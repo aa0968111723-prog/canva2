@@ -1,0 +1,66 @@
+import type { FolioDoc, VecObj } from "@/lib/documents/types";
+import { objBounds, type Bounds } from "@/lib/editor/geometry";
+
+export type AlignEdge = "left" | "right" | "top" | "bottom" | "hcenter" | "vcenter";
+
+export function selectedObjects(doc: FolioDoc, ids: string[]): VecObj[] {
+  const set = new Set(ids);
+  const out: VecObj[] = [];
+  for (const l of doc.layers) {
+    for (const o of l.objects) if (set.has(o.id)) out.push(o);
+  }
+  return out;
+}
+
+export function alignDeltas(objs: VecObj[], edge: AlignEdge, frame?: Bounds): Map<string, { x: number; y: number }> {
+  const map = new Map<string, { x: number; y: number }>();
+  if (!objs.length) return map;
+  const bounds = objs.map((o) => ({ o, b: objBounds(o) }));
+  const box = frame ?? (() => {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const { b } of bounds) {
+      minX = Math.min(minX, b.x);
+      minY = Math.min(minY, b.y);
+      maxX = Math.max(maxX, b.x + b.width);
+      maxY = Math.max(maxY, b.y + b.height);
+    }
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+  })();
+  for (const { o, b } of bounds) {
+    let x = 0,
+      y = 0;
+    if (edge === "left") x = box.x - b.x;
+    if (edge === "right") x = box.x + box.width - (b.x + b.width);
+    if (edge === "hcenter") x = box.x + box.width / 2 - (b.x + b.width / 2);
+    if (edge === "top") y = box.y - b.y;
+    if (edge === "bottom") y = box.y + box.height - (b.y + b.height);
+    if (edge === "vcenter") y = box.y + box.height / 2 - (b.y + b.height / 2);
+    map.set(o.id, { x, y });
+  }
+  return map;
+}
+
+export function distributeDeltas(objs: VecObj[], axis: "h" | "v"): Map<string, { x: number; y: number }> {
+  const map = new Map<string, { x: number; y: number }>();
+  if (objs.length < 3) return map;
+  const items = objs.map((o) => ({ o, b: objBounds(o) }));
+  items.sort((a, b) => (axis === "h" ? a.b.x - b.b.x : a.b.y - b.b.y));
+  const first = items[0]!;
+  const last = items[items.length - 1]!;
+  const span =
+    axis === "h"
+      ? last.b.x + last.b.width - first.b.x - items.reduce((s, i) => s + i.b.width, 0)
+      : last.b.y + last.b.height - first.b.y - items.reduce((s, i) => s + i.b.height, 0);
+  const gap = span / (items.length - 1);
+  let cursor = axis === "h" ? first.b.x : first.b.y;
+  for (const it of items) {
+    if (axis === "h") {
+      map.set(it.o.id, { x: cursor - it.b.x, y: 0 });
+      cursor += it.b.width + gap;
+    } else {
+      map.set(it.o.id, { x: 0, y: cursor - it.b.y });
+      cursor += it.b.height + gap;
+    }
+  }
+  return map;
+}
