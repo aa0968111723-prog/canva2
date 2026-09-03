@@ -43,6 +43,32 @@ export function objBounds(obj: VecObj): Bounds {
   return { x: obj.x, y: obj.y, width: "width" in obj ? obj.width : 0, height: "height" in obj ? obj.height : 0 };
 }
 
+export function objWorldBounds(obj: VecObj): Bounds {
+  const b = objBounds(obj);
+  if (!obj.rotation) return b;
+  const c = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+  const rad = (obj.rotation * Math.PI) / 180;
+  const corners = [
+    rotatePt({ x: b.x, y: b.y }, c, rad),
+    rotatePt({ x: b.x + b.width, y: b.y }, c, rad),
+    rotatePt({ x: b.x, y: b.y + b.height }, c, rad),
+    rotatePt({ x: b.x + b.width, y: b.y + b.height }, c, rad),
+  ];
+  return unionBounds(corners.map((p) => ({ x: p.x, y: p.y, width: 0, height: 0 })));
+}
+
+export function degToRad(deg: number) {
+  return (deg * Math.PI) / 180;
+}
+
+export function snapAngleDeg(deg: number, step = 15) {
+  return Math.round(deg / step) * step;
+}
+
+export function boundsIntersect(a: Bounds, b: Bounds) {
+  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+}
+
 export function unionBounds(list: Bounds[]): Bounds {
   if (!list.length) return { x: 0, y: 0, width: 0, height: 0 };
   let minX = Infinity,
@@ -56,6 +82,10 @@ export function unionBounds(list: Bounds[]): Bounds {
     maxY = Math.max(maxY, b.y + b.height);
   }
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+export function unionOf(objs: VecObj[]): Bounds {
+  return unionBounds(objs.map(objWorldBounds));
 }
 
 export function translateObj(obj: VecObj, dx: number, dy: number): VecObj {
@@ -172,10 +202,69 @@ export function resizeObj(
   handle: string,
   local: Pt,
   keepRatio: boolean,
+  fromCenter = false,
 ): VecObj {
+  if (obj.type === "line" && (handle === "start" || handle === "end")) {
+    const anchor = handle === "start" ? { x: obj.x2, y: obj.y2 } : { x: obj.x, y: obj.y };
+    let next = { ...local };
+    if (keepRatio) {
+      const dx = local.x - anchor.x;
+      const dy = local.y - anchor.y;
+      if (Math.abs(dx) > Math.abs(dy) * 2) next = { x: local.x, y: anchor.y };
+      else if (Math.abs(dy) > Math.abs(dx) * 2) next = { x: anchor.x, y: local.y };
+      else {
+        const s = Math.max(Math.abs(dx), Math.abs(dy));
+        next = { x: anchor.x + Math.sign(dx) * s, y: anchor.y + Math.sign(dy) * s };
+      }
+    }
+    return handle === "start" ? { ...obj, x: next.x, y: next.y } : { ...obj, x2: next.x, y2: next.y };
+  }
   const b = objBounds(obj);
+  const next = applyBoundsResize(b, handle, local, keepRatio, fromCenter);
+  const sx = next.width / (b.width || 1);
+  const sy = next.height / (b.height || 1);
+  const origin = fromCenter
+    ? { x: b.x + b.width / 2, y: b.y + b.height / 2 }
+    : handleOrigin(b, handle);
+  return scaleObj(obj, sx, sy, origin);
+}
+
+export function handleOrigin(b: Bounds, handle: string): Pt {
+  const right = b.x + b.width;
+  const bottom = b.y + b.height;
+  const cx = b.x + b.width / 2;
+  const cy = b.y + b.height / 2;
+  if (handle === "nw") return { x: right, y: bottom };
+  if (handle === "ne") return { x: b.x, y: bottom };
+  if (handle === "sw") return { x: right, y: b.y };
+  if (handle === "se") return { x: b.x, y: b.y };
+  if (handle === "n") return { x: cx, y: bottom };
+  if (handle === "s") return { x: cx, y: b.y };
+  if (handle === "w") return { x: right, y: cy };
+  if (handle === "e") return { x: b.x, y: cy };
+  return { x: cx, y: cy };
+}
+
+export function applyBoundsResize(
+  b: Bounds,
+  handle: string,
+  local: Pt,
+  keepRatio: boolean,
+  fromCenter = false,
+): Bounds {
+  if (fromCenter) {
+    const cx = b.x + b.width / 2;
+    const cy = b.y + b.height / 2;
+    let hw = handle.includes("e") || handle.includes("w") ? Math.abs(local.x - cx) : b.width / 2;
+    let hh = handle.includes("n") || handle.includes("s") ? Math.abs(local.y - cy) : b.height / 2;
+    if (keepRatio) {
+      const r = b.height / (b.width || 1);
+      if (handle === "n" || handle === "s") hw = hh / (r || 1);
+      else hh = hw * r;
+    }
+    return { x: cx - hw, y: cy - hh, width: Math.max(1, hw * 2), height: Math.max(1, hh * 2) };
+  }
   let { x, y, width, height } = b;
-  const r = height / (width || 1);
   if (handle.includes("e")) width = local.x - x;
   if (handle.includes("s")) height = local.y - y;
   if (handle.includes("w")) {
@@ -187,27 +276,47 @@ export function resizeObj(
     y = local.y;
   }
   if (keepRatio && width > 0 && height > 0) {
+    const r = b.height / (b.width || 1);
     if (handle === "n" || handle === "s") width = height / (r || 1);
     else if (handle === "e" || handle === "w") height = width * r;
     else height = width * r;
   }
-  width = Math.max(1, width);
-  height = Math.max(1, height);
-  const dx = x - b.x;
-  const dy = y - b.y;
-  const sx = width / (b.width || 1);
-  const sy = height / (b.height || 1);
-  if (obj.type === "path") {
-    return {
-      ...obj,
-      points: obj.points.map((p) => ({ ...p, x: x + (p.x - b.x) * sx, y: y + (p.y - b.y) * sy })),
-    };
-  }
+  return { x, y, width: Math.max(1, width), height: Math.max(1, height) };
+}
+
+export type HandleName = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se" | "rotate" | "start" | "end";
+
+export function boundsHandles(b: Bounds, zoom: number, rotation = 0, origin?: Pt): { name: HandleName; pt: Pt }[] {
+  const c = origin ?? { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+  const raw: { name: HandleName; pt: Pt }[] = [
+    { name: "nw", pt: { x: b.x, y: b.y } },
+    { name: "ne", pt: { x: b.x + b.width, y: b.y } },
+    { name: "sw", pt: { x: b.x, y: b.y + b.height } },
+    { name: "se", pt: { x: b.x + b.width, y: b.y + b.height } },
+    { name: "n", pt: { x: c.x, y: b.y } },
+    { name: "s", pt: { x: c.x, y: b.y + b.height } },
+    { name: "w", pt: { x: b.x, y: c.y } },
+    { name: "e", pt: { x: b.x + b.width, y: c.y } },
+    { name: "rotate", pt: { x: c.x, y: b.y - 18 / zoom } },
+  ];
+  if (!rotation) return raw;
+  const rot = (rotation * Math.PI) / 180;
+  return raw.map((h) => ({ name: h.name, pt: rotatePt(h.pt, c, rot) }));
+}
+
+export function selectionHandles(obj: VecObj, zoom: number): { name: HandleName; pt: Pt }[] {
   if (obj.type === "line") {
-    return { ...obj, x: obj.x + dx, y: obj.y + dy, x2: x + (obj.x2 - b.x) * sx, y2: y + (obj.y2 - b.y) * sy };
+    const mid = { x: (obj.x + obj.x2) / 2, y: (obj.y + obj.y2) / 2 };
+    const raw: { name: HandleName; pt: Pt }[] = [
+      { name: "start", pt: { x: obj.x, y: obj.y } },
+      { name: "end", pt: { x: obj.x2, y: obj.y2 } },
+      { name: "rotate", pt: { x: mid.x, y: mid.y - 18 / zoom } },
+    ];
+    if (!obj.rotation) return raw;
+    const rot = (obj.rotation * Math.PI) / 180;
+    return raw.map((h) => ({ name: h.name, pt: rotatePt(h.pt, mid, rot) }));
   }
-  if (obj.type === "text") return { ...obj, x, y, width };
-  return { ...obj, x, y, ...( "width" in obj ? { width } : {}), ...("height" in obj ? { height } : {}) } as VecObj;
+  return boundsHandles(objBounds(obj), zoom, obj.rotation, objCenter(obj));
 }
 
 export function scaleObj(obj: VecObj, sx: number, sy: number, origin: Pt): VecObj {
@@ -241,6 +350,32 @@ export function scaleObj(obj: VecObj, sx: number, sy: number, origin: Pt): VecOb
   if ("height" in next) (next as { height: number }).height = Math.max(1, next.height * Math.abs(sy));
   if (next.type === "text") next.fontSize = Math.max(8, next.fontSize * Math.abs(sy));
   return next;
+}
+
+export function scaleManyFromHandle(
+  objs: VecObj[],
+  box: Bounds,
+  handle: string,
+  local: Pt,
+  keepRatio: boolean,
+  fromCenter = false,
+): VecObj[] {
+  const next = applyBoundsResize(box, handle, local, keepRatio, fromCenter);
+  const sx = next.width / (box.width || 1);
+  const sy = next.height / (box.height || 1);
+  const origin = fromCenter
+    ? { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+    : handleOrigin(box, handle);
+  return objs.map((o) => scaleObj(o, sx, sy, origin));
+}
+
+export function rotateObjAround(obj: VecObj, origin: Pt, deg: number): VecObj {
+  if (!deg) return obj;
+  const rad = (deg * Math.PI) / 180;
+  const c = objCenter(obj);
+  const nc = rotatePt(c, origin, rad);
+  const moved = translateObj(obj, nc.x - c.x, nc.y - c.y);
+  return { ...moved, rotation: moved.rotation + deg };
 }
 
 export function pathBounds(points: Pt[]): Bounds {

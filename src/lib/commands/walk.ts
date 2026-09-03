@@ -77,7 +77,9 @@ export function summarizeDoc(doc: FolioDoc): string {
   const boards = doc.artboards?.length ?? 0;
   const objs = countObjects(doc);
   const tokens = doc.tokens?.length ?? 0;
+  const sources = doc.sources?.length ?? 0;
   const boardPart = boards ? `${boards} 塊畫板` : "無畫板";
   const tokenPart = tokens ? `、${tokens} 個 token` : "";
-  return `「${doc.name}」${boardPart}、${objs} 個物件${tokenPart}`;
+  const sourcePart = sources ? `、${sources} 個網站來源` : "";
+  return `「${doc.name}」${boardPart}、${objs} 個物件${tokenPart}${sourcePart}`;
 }

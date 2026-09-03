@@ -35,6 +35,7 @@ export function ToolRail({ onPicked }: { onPicked?: () => void }) {
             type="button"
             data-testid={`tool-${active}`}
             aria-label={TOOL_LABEL[active]}
+            title={TOOL_LABEL[active]}
             onPointerDown={(e) => {
               e.stopPropagation();
               if (g.tools.length > 1) {

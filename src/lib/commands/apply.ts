@@ -8,11 +8,15 @@ import {
   type FolioCommand,
   type ObjectPatch,
 } from "@/lib/commands/types";
+import { applyDesignCommand, applyObjectPatchExtras, applyUpdateToken } from "@/lib/commands/design-ops";
+import { MAX_SNAPSHOT_CHARS } from "@/lib/commands/parse";
 import { deleteByIds, findObject, mapByIds, replaceObject, summarizeDoc, walkObjects } from "@/lib/commands/walk";
 import { makeArtboard, migrateLegacyToArtboards, nextArtboardOrigin, rehomeObject, syncExtent } from "@/lib/documents/artboards";
 import { makeGroup, makeLayer, makeRect, makeText, nextName, noneFill, solid } from "@/lib/documents/factory";
-import type { Fill, FolioDoc, GroupObj, Layer, Stroke, VecObj } from "@/lib/documents/types";
-import { objBounds, scaleObj, translateObj, unionBounds } from "@/lib/editor/geometry";
+import type { ExternalSource, FolioDoc, GroupObj, Layer, Stroke, VecObj } from "@/lib/documents/types";
+import { objWorldBounds, scaleObj, translateObj, unionBounds } from "@/lib/editor/geometry";
+import { makeExternalSource, patchSource, viewportSize } from "@/lib/site/source";
+import { hostnameOf, sanitizeSiteUrl, storedHref } from "@/lib/site/url";
 
 function fail(op: string, code: CommandErrorCode, message: string, before = ""): CommandApplyResult {
   return {
@@ -31,13 +35,13 @@ function ok(
   doc: FolioDoc,
   before: string,
   affectedIds: string[],
-  extra?: { selectIds?: string[]; result?: Record<string, unknown> },
+  extra?: { selectIds?: string[]; result?: Record<string, unknown>; label?: string },
 ): CommandApplyResult {
   const next = syncExtent({ ...doc, updatedAt: Date.now() });
   return {
     ok: true,
     op,
-    label: COMMAND_LABEL[op],
+    label: extra?.label ?? COMMAND_LABEL[op],
     before,
     after: summarizeDoc(next),
     affectedIds,
@@ -94,16 +98,10 @@ function applyPatch(obj: VecObj, patch: ObjectPatch): VecObj {
     if (patch.fontFamily != null) next.fontFamily = patch.fontFamily;
     if (patch.align != null) next.align = patch.align;
     if (patch.bindKey !== undefined) next.bindKey = patch.bindKey || undefined;
+    if (patch.letterSpacing != null) next.letterSpacing = patch.letterSpacing;
+    if (patch.lineHeight != null) next.lineHeight = patch.lineHeight;
   }
-  return next;
-}
-
-function replaceColor(fill: Fill, from: string, to: string): Fill {
-  if (fill.kind === "solid" && fill.color.toLowerCase() === from) return { ...fill, color: to };
-  if ((fill.kind === "linear" || fill.kind === "radial") && fill.stops.some((s) => s.color.toLowerCase() === from)) {
-    return { ...fill, stops: fill.stops.map((s) => (s.color.toLowerCase() === from ? { ...s, color: to } : s)) };
-  }
-  return fill;
+  return applyObjectPatchExtras(next, patch);
 }
 
 function pickVectorLayer(doc: FolioDoc, layerId?: string, fallback?: string | null): { layers: Layer[]; layer: Layer } {
@@ -141,109 +139,164 @@ function ungroupList(objects: VecObj[], ids: Set<string>): { objects: VecObj[]; 
   return { objects: out, affected, children };
 }
 
-function hostnameOf(url: string) {
+function hostnameOfSafe(url: string) {
   try {
-    return new URL(url).hostname || "網站";
+    return hostnameOf(url);
   } catch {
     return "網站";
   }
 }
 
+function cleanImportedHref(raw: string): { ok: true; href: string; stripped: string[] } | { ok: false; message: string; stripped: string[] } {
+  const trimmed = raw.trim();
+  const relative = trimmed.startsWith("/") && !trimmed.startsWith("//");
+  const sanitized = sanitizeSiteUrl(trimmed);
+  if (!sanitized.ok) return sanitized;
+  if (relative) {
+    const u = sanitized.url;
+    return { ok: true, href: `${u.pathname}${u.search}${u.hash}`, stripped: sanitized.stripped };
+  }
+  return { ok: true, href: storedHref(sanitized.url), stripped: sanitized.stripped };
+}
+
 function applyImportSite(doc: FolioDoc, cmd: Extract<FolioCommand, { op: "importSite" }>): CommandApplyResult {
   const before = summarizeDoc(doc);
-  const base = migrateLegacyToArtboards(doc);
-  const title = (cmd.title || hostnameOf(cmd.url)).slice(0, 80);
+  const sanitized = cmd.url
+    ? cleanImportedHref(cmd.url)
+    : cmd.snapshotImage
+      ? { ok: true as const, href: "", stripped: [] as string[] }
+      : { ok: false as const, message: "網址無效", stripped: [] as string[] };
+  if (!sanitized.ok && !cmd.snapshotImage) return fail("importSite", "invalid", sanitized.message, before);
+  const cleanUrl = sanitized.ok ? sanitized.href : cmd.url || "";
+  if (cmd.mode === "snapshot" && !cmd.snapshotImage && cmd.reconstruct !== true && !(cmd.title || cmd.headings?.length || cmd.colors?.length)) {
+    return fail("importSite", "invalid", "Snapshot 模式需要上傳截圖或設計稿，Folio 不會去截跨來源 iframe。", before);
+  }
+  if (cmd.snapshotImage && cmd.snapshotImage.length > MAX_SNAPSHOT_CHARS) {
+    return fail("importSite", "invalid", "截圖太大，請壓縮後再上傳", before);
+  }
+  const mode = cmd.mode ?? "snapshot";
+  const reconstruct = cmd.reconstruct ?? (!cmd.mode && !cmd.snapshotImage);
+  const title = (cmd.name || cmd.title || (cleanUrl ? hostnameOfSafe(cleanUrl) : "") || (mode === "snapshot" ? "截圖" : "網站")).slice(0, 80);
   const theme = cmd.themeColor && /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(cmd.themeColor) ? cmd.themeColor : "#161618";
-  const width = 390;
-  const height = 640;
+  const vp = cmd.viewport ?? (mode === "live" || mode === "cooperative" ? "phone" : "phone");
+  const size = viewportSize(vp);
+  const width = Math.max(8, Math.round(cmd.width ?? (reconstruct ? 390 : size.width)));
+  const height = Math.max(8, Math.round(cmd.height ?? (reconstruct ? 640 : size.height)));
+  const base = migrateLegacyToArtboards(doc);
   const origin = nextArtboardOrigin(base, width);
+  const background = cmd.background ?? "#f3f1ec";
+  const source = makeExternalSource({
+    mode,
+    name: title,
+    url: cleanUrl,
+    viewport: cmd.viewport ?? vp,
+    width,
+    height,
+    background,
+    zoom: cmd.zoom,
+    interactive: cmd.interactive,
+    notes: cmd.notes,
+    snapshotImage: cmd.snapshotImage,
+    frameStatus: cmd.frameStatus,
+  });
   const board = {
-    ...makeArtboard(nextName((base.artboards ?? []).map((a) => a.name), title), width, height, origin, "#f3f1ec"),
-    sourceUrl: cmd.url,
+    ...makeArtboard(nextName((base.artboards ?? []).map((a) => a.name), title), width, height, origin, background),
+    sourceUrl: cleanUrl || undefined,
+    sourceId: source.id,
   };
-  const x = board.x;
-  const y = board.y;
-  const ink = solid("#161618");
-  const paper = solid("#f3f1ec");
-  const objects: VecObj[] = [
-    makeRect({
-      name: "頂欄",
-      x,
-      y,
-      width,
-      height: 72,
-      fill: solid(theme),
-      stroke: { color: theme, width: 0, opacity: 1, cap: "round", join: "round", dash: [], align: "center" },
-    }),
-    makeRect({ name: "內容底", x, y: y + 72, width, height: height - 72, fill: paper }),
-    makeText({
-      name: "站名",
-      x: x + 24,
-      y: y + 22,
-      text: title,
-      width: 342,
-      fontSize: 20,
-      fontWeight: 600,
-      fill: paper,
-      bindKey: "title",
-    }),
-    makeText({
-      name: "說明",
-      x: x + 24,
-      y: y + 96,
-      text: (cmd.description || "尚未提供說明").slice(0, 180),
-      width: 342,
-      fontSize: 14,
-      fontWeight: 400,
-      fill: ink,
-      bindKey: "body",
-    }),
-  ];
-  let yy = y + 180;
-  for (const heading of (cmd.headings ?? []).slice(0, 4)) {
+  let layers = base.layers.map((l) => ({ ...l, objects: [...l.objects] }));
+  const placed: VecObj[] = [];
+  if (reconstruct) {
+    const x = board.x;
+    const y = board.y;
+    const ink = solid("#161618");
+    const paper = solid("#f3f1ec");
+    const objects: VecObj[] = [
+      makeRect({
+        name: "頂欄",
+        x,
+        y,
+        width,
+        height: 72,
+        fill: solid(theme),
+        stroke: { color: theme, width: 0, opacity: 1, cap: "round", join: "round", dash: [], align: "center" },
+      }),
+      makeRect({ name: "內容底", x, y: y + 72, width, height: height - 72, fill: paper }),
+      makeText({
+        name: "站名",
+        x: x + 24,
+        y: y + 22,
+        text: title,
+        width: Math.max(80, width - 48),
+        fontSize: 20,
+        fontWeight: 600,
+        fill: paper,
+        bindKey: "title",
+      }),
+      makeText({
+        name: "說明",
+        x: x + 24,
+        y: y + 96,
+        text: (cmd.description || "尚未提供說明").slice(0, 180),
+        width: Math.max(80, width - 48),
+        fontSize: 14,
+        fontWeight: 400,
+        fill: ink,
+        bindKey: "body",
+      }),
+    ];
+    let yy = y + 180;
+    for (const heading of (cmd.headings ?? []).slice(0, 4)) {
+      objects.push(
+        makeText({
+          name: heading.slice(0, 24),
+          x: x + 24,
+          y: yy,
+          text: heading,
+          width: Math.max(80, width - 48),
+          fontSize: 16,
+          fontWeight: 600,
+          fill: ink,
+        }),
+      );
+      yy += 36;
+    }
+    const colors = (cmd.colors ?? []).slice(0, 6);
+    colors.forEach((c, i) => {
+      objects.push(
+        makeRect({
+          name: c,
+          x: x + 24 + i * 56,
+          y: y + height - 88,
+          width: 48,
+          height: 48,
+          corner: 8,
+          fill: solid(c),
+        }),
+      );
+    });
     objects.push(
       makeText({
-        name: heading.slice(0, 24),
+        name: "來源",
         x: x + 24,
-        y: yy,
-        text: heading,
-        width: 342,
-        fontSize: 16,
-        fontWeight: 600,
-        fill: ink,
+        y: y + height - 32,
+        text: `自 ${hostnameOfSafe(cleanUrl)} 匯入的視覺稿`,
+        width: Math.max(80, width - 48),
+        fontSize: 11,
+        fontWeight: 400,
+        fill: solid("#8a909a"),
       }),
     );
-    yy += 36;
+    placed.push(...objects.map((o) => ({ ...o, artboardId: board.id, fill: o.fill.kind === "none" ? noneFill() : o.fill })));
+    const picked = pickVectorLayer({ ...base, layers });
+    layers = picked.layers;
+    picked.layer.objects = [...picked.layer.objects, ...placed];
   }
-  const colors = (cmd.colors ?? []).slice(0, 6);
-  colors.forEach((c, i) => {
-    objects.push(
-      makeRect({
-        name: c,
-        x: x + 24 + i * 56,
-        y: y + height - 88,
-        width: 48,
-        height: 48,
-        corner: 8,
-        fill: solid(c),
-      }),
-    );
-  });
-  objects.push(
-    makeText({
-      name: "來源",
-      x: x + 24,
-      y: y + height - 32,
-      text: `自 ${hostnameOf(cmd.url)} 匯入的視覺稿`,
-      width: 342,
-      fontSize: 11,
-      fontWeight: 400,
-      fill: solid("#8a909a"),
-    }),
-  );
-  const placed = objects.map((o) => ({ ...o, artboardId: board.id, fill: o.fill.kind === "none" ? noneFill() : o.fill }));
-  const { layers, layer } = pickVectorLayer(base);
-  layer.objects = [...layer.objects, ...placed];
+  if (cmd.snapshotImage) {
+    const pixel = makeLayer("pixel", `${title} 截圖`);
+    pixel.pixelsByBoard = { [board.id]: cmd.snapshotImage };
+    layers = [...layers, pixel];
+  }
   const token = {
     id: `theme-${board.id.slice(0, 8)}`,
     name: `${title} 主色`,
@@ -255,14 +308,122 @@ function applyImportSite(doc: FolioDoc, cmd: Extract<FolioCommand, { op: "import
     artboards: [...(base.artboards ?? []), board],
     layers,
     tokens: [...(base.tokens ?? []), token],
+    sources: [...(base.sources ?? []), source],
   };
-  return ok("importSite", next, before, [board.id, ...placed.map((o) => o.id)], {
+  const modeLabel = mode === "live" ? "Live" : mode === "cooperative" ? "Cooperative" : "Snapshot";
+  return ok("importSite", next, before, [board.id, source.id, ...placed.map((o) => o.id)], {
     selectIds: [],
-    result: { artboardId: board.id, url: cmd.url, title, themeColor: theme },
+    result: {
+      artboardId: board.id,
+      sourceId: source.id,
+      url: cleanUrl,
+      title,
+      themeColor: theme,
+      mode,
+      stripped: sanitized.ok ? sanitized.stripped : [],
+    },
+    label: `匯入網站（${modeLabel}）`,
   });
 }
 
+function applyUpdateSite(doc: FolioDoc, cmd: Extract<FolioCommand, { op: "updateSite" }>): CommandApplyResult {
+  const before = summarizeDoc(doc);
+  const src = doc.sources?.find((s) => s.id === cmd.sourceId);
+  if (!src) return fail("updateSite", "not_found", "找不到這個網站來源", before);
+  const patch = cmd.patch;
+  const nextSrc: ExternalSource = { ...src, updatedAt: Date.now() };
+  if (patch.mode) {
+    nextSrc.mode = patch.mode;
+    if (patch.mode === "cooperative" && nextSrc.coopStatus !== "connected") nextSrc.coopStatus = "waiting";
+    if (patch.mode !== "cooperative") {
+      nextSrc.coopStatus = undefined;
+      nextSrc.coopSelectedId = null;
+    }
+    if (patch.mode !== "snapshot") {
+      /* keep snapshot image for fallback */
+    }
+  }
+  if (patch.name != null) nextSrc.name = patch.name.slice(0, 80);
+  if (patch.viewport) {
+    nextSrc.viewport = patch.viewport;
+    if (patch.width == null && patch.height == null && patch.viewport !== "custom") {
+      const size = viewportSize(patch.viewport);
+      nextSrc.width = size.width;
+      nextSrc.height = size.height;
+    }
+  }
+  if (patch.width != null) nextSrc.width = Math.max(8, Math.round(patch.width));
+  if (patch.height != null) nextSrc.height = Math.max(8, Math.round(patch.height));
+  if (patch.background != null) nextSrc.background = patch.background;
+  if (patch.zoom != null) nextSrc.zoom = Math.min(4, Math.max(0.25, patch.zoom));
+  if (patch.interactive != null) nextSrc.interactive = patch.interactive;
+  if (patch.notes != null) nextSrc.notes = patch.notes.slice(0, 400);
+  if (patch.snapshotImage === null) nextSrc.snapshotImage = undefined;
+  else if (typeof patch.snapshotImage === "string") {
+    if (patch.snapshotImage.length > MAX_SNAPSHOT_CHARS) {
+      return fail("updateSite", "invalid", "截圖太大，請壓縮後再上傳", before);
+    }
+    nextSrc.snapshotImage = patch.snapshotImage;
+  }
+  if (patch.frameStatus) nextSrc.frameStatus = patch.frameStatus;
+  if (patch.coopStatus) nextSrc.coopStatus = patch.coopStatus;
+  if (patch.coopSelectedId !== undefined) nextSrc.coopSelectedId = patch.coopSelectedId;
+  let next = patchSource(doc, src.id, nextSrc);
+  const linked = (next.artboards ?? []).map((a) => {
+    if (a.sourceId !== src.id) return a;
+    return {
+      ...a,
+      width: nextSrc.width,
+      height: nextSrc.height,
+      background: nextSrc.background,
+      name: a.name === src.name ? nextSrc.name : a.name,
+      sourceUrl: nextSrc.url || a.sourceUrl,
+    };
+  });
+  next = { ...next, artboards: linked };
+  if (typeof patch.snapshotImage === "string") {
+    const board = linked.find((a) => a.sourceId === src.id);
+    if (board) {
+      const pixel = next.layers.find((l) => l.kind === "pixel" && l.pixelsByBoard?.[board.id]);
+      if (pixel) {
+        next = {
+          ...next,
+          layers: next.layers.map((l) =>
+            l.id === pixel.id ? { ...l, pixelsByBoard: { ...l.pixelsByBoard, [board.id]: patch.snapshotImage as string } } : l,
+          ),
+        };
+      } else {
+        const layer = makeLayer("pixel", `${nextSrc.name} 截圖`);
+        layer.pixelsByBoard = { [board.id]: patch.snapshotImage };
+        next = { ...next, layers: [...next.layers, layer] };
+      }
+    }
+  }
+  return ok("updateSite", next, before, [src.id, ...linked.filter((a) => a.sourceId === src.id).map((a) => a.id)], {
+    result: { sourceId: src.id, mode: nextSrc.mode },
+  });
+}
+
+const NESTED_BLOCK = new Set(["batch", "proposeChanges", "publish"]);
+
+function applyNested(doc: FolioDoc, commands: FolioCommand[], ctx: ApplyContext, before: string, op: CommandOp): CommandApplyResult {
+  let current = doc;
+  const affected: string[] = [];
+  const steps: { op: string; label: string; affectedIds: string[] }[] = [];
+  for (const inner of commands) {
+    if (NESTED_BLOCK.has(inner.op)) return fail(op, "invalid", `不可巢狀 ${inner.op}`, before);
+    const r = applyCommand(current, inner, ctx);
+    if (!r.ok) return { ...r, op, label: COMMAND_LABEL[op] };
+    if (r.doc) current = r.doc;
+    affected.push(...r.affectedIds);
+    steps.push({ op: r.op, label: r.label, affectedIds: r.affectedIds });
+  }
+  return ok(op, current, before, [...new Set(affected)], { result: { steps, count: commands.length } });
+}
+
 export function applyCommand(doc: FolioDoc, cmd: FolioCommand, ctx: ApplyContext = {}): CommandApplyResult {
+  const designed = applyDesignCommand(doc, cmd, ctx);
+  if (designed) return designed;
   const before = summarizeDoc(doc);
   switch (cmd.op) {
     case "addObject": {
@@ -322,7 +483,7 @@ export function applyCommand(doc: FolioDoc, cmd: FolioCommand, ctx: ApplyContext
       const { free } = splitLocked(hits);
       if (!free.length) return fail(cmd.op, "locked", "物件已鎖定", before);
       const ids = new Set(free.map((h) => h.obj.id));
-      const box = unionBounds(free.map((h) => objBounds(h.obj)));
+      const box = unionBounds(free.map((h) => objWorldBounds(h.obj)));
       const origin =
         cmd.origin === "topLeft" ? { x: box.x, y: box.y } : { x: box.x + box.width / 2, y: box.y + box.height / 2 };
       const next = mapLayers(doc, (l) =>
@@ -413,6 +574,8 @@ export function applyCommand(doc: FolioDoc, cmd: FolioCommand, ctx: ApplyContext
         fontWeight: cmd.fontWeight,
         fontFamily: cmd.fontFamily,
         align: cmd.align,
+        letterSpacing: cmd.letterSpacing,
+        lineHeight: cmd.lineHeight,
       };
       const next = mapLayers(doc, (l) =>
         l.kind === "vector"
@@ -435,10 +598,14 @@ export function applyCommand(doc: FolioDoc, cmd: FolioCommand, ctx: ApplyContext
               ...l,
               objects: mapByIds(l.objects, idSet, (o) => {
                 if (cmd.target === "stroke") {
-                  return { ...o, stroke: { ...o.stroke, color, opacity: opacity ?? o.stroke.opacity, width: o.stroke.width || 1 } };
+                  return {
+                    ...o,
+                    strokeTokenId: undefined,
+                    stroke: { ...o.stroke, color, opacity: opacity ?? o.stroke.opacity, width: o.stroke.width || 1 },
+                  };
                 }
-                if (o.fill.kind === "solid") return { ...o, fill: { kind: "solid", color, opacity: opacity ?? o.fill.opacity } };
-                if (o.fill.kind === "none") return { ...o, fill: { kind: "solid", color, opacity: opacity ?? 1 } };
+                if (o.fill.kind === "solid") return { ...o, fillTokenId: undefined, fill: { kind: "solid", color, opacity: opacity ?? o.fill.opacity } };
+                if (o.fill.kind === "none") return { ...o, fillTokenId: undefined, fill: { kind: "solid", color, opacity: opacity ?? 1 } };
                 return o;
               }),
             }
@@ -446,31 +613,37 @@ export function applyCommand(doc: FolioDoc, cmd: FolioCommand, ctx: ApplyContext
       );
       return ok(cmd.op, next, before, [...idSet], { selectIds: [...idSet] });
     }
-    case "updateToken": {
-      const tokens = [...(doc.tokens ?? [])];
-      const incoming = cmd.token;
-      const idx = tokens.findIndex((t) => t.id === incoming.id || t.name === incoming.name);
-      const prev = idx >= 0 ? tokens[idx] : null;
-      if (idx >= 0) tokens[idx] = { ...tokens[idx]!, ...incoming, id: tokens[idx]!.id };
-      else tokens.push(incoming);
-      let nextDoc: FolioDoc = { ...doc, tokens };
-      const affected = [incoming.id];
-      if (cmd.replaceUsage !== false && incoming.kind === "color" && prev && prev.value.toLowerCase() !== incoming.value.toLowerCase()) {
-        const from = prev.value.toLowerCase();
-        const to = incoming.value;
-        nextDoc = mapLayers(nextDoc, (l) => ({
-          ...l,
-          objects: l.objects.map(function rec(o: VecObj): VecObj {
-            const fill = replaceColor(o.fill, from, to);
-            const stroke = o.stroke.color.toLowerCase() === from ? { ...o.stroke, color: to } : o.stroke;
-            const mapped = { ...o, fill, stroke };
-            if (mapped.type === "group") return { ...mapped, children: mapped.children.map(rec) };
-            return mapped;
-          }),
-        }));
-        walkObjects(nextDoc, (h) => affected.push(h.obj.id));
+    case "updateToken":
+      return applyUpdateToken(doc, cmd, before);
+    case "batch": {
+      if (!cmd.commands.length) return fail(cmd.op, "invalid", "批次是空的", before);
+      const result = applyNested(doc, cmd.commands, ctx, before, "batch");
+      if (!result.ok) return result;
+      return { ...result, label: cmd.label?.trim() || result.label };
+    }
+    case "proposeChanges": {
+      if (!cmd.commands.length) return fail(cmd.op, "invalid", "沒有建議的變更", before);
+      const preview = applyNested(doc, cmd.commands, ctx, before, "batch");
+      if (!preview.ok) {
+        return fail(cmd.op, preview.error?.code ?? "invalid", `無法預覽：${preview.error?.message ?? "指令失敗"}`, before);
       }
-      return ok(cmd.op, nextDoc, before, [...new Set(affected)], { result: { token: incoming } });
+      return {
+        ok: true,
+        op: cmd.op,
+        label: cmd.title,
+        before,
+        after: preview.after,
+        affectedIds: preview.affectedIds,
+        doc: preview.doc,
+        result: {
+          title: cmd.title,
+          summary: cmd.summary ?? "",
+          commands: cmd.commands,
+          previewAfter: preview.after,
+          steps: preview.result?.steps,
+          isProposal: true,
+        },
+      };
     }
     case "createArtboard": {
       const base = migrateLegacyToArtboards(doc);
@@ -488,8 +661,12 @@ export function applyCommand(doc: FolioDoc, cmd: FolioCommand, ctx: ApplyContext
     }
     case "importSite":
       return applyImportSite(doc, cmd);
+    case "updateSite":
+      return applyUpdateSite(doc, cmd);
     case "publish":
       return fail(cmd.op, "unsupported", "發布會寫入公開資料庫，需由編輯器或 MCP 執行", before);
+    default:
+      return fail((cmd as FolioCommand).op, "unsupported", "未處理的指令", before);
   }
 }
 
@@ -502,6 +679,12 @@ export function commandToMcpText(result: CommandApplyResult): string {
 }
 
 export function mcpCommandPayload(result: CommandApplyResult): Record<string, unknown> {
+  const raw = result.result;
+  let safe: unknown = raw;
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && "writeToken" in raw) {
+    const { writeToken: _hidden, ...rest } = raw as Record<string, unknown>;
+    safe = rest;
+  }
   return {
     ok: result.ok,
     op: result.op,
@@ -510,6 +693,6 @@ export function mcpCommandPayload(result: CommandApplyResult): Record<string, un
     after: result.after,
     affectedIds: result.affectedIds,
     error: result.error,
-    result: result.result,
+    result: safe,
   };
 }

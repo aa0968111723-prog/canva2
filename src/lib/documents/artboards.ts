@@ -17,6 +17,11 @@ export const ADD_BOARD_PRESETS: SizePreset[] = ARTBOARD_PRESETS.filter((p) =>
   ["a4-p", "sq", "story", "icon", "card", "custom"].includes(p.id),
 );
 
+export function artboardSafeRect(f: Artboard): Bounds {
+  const inset = Math.max(12, Math.round(Math.min(f.width, f.height) * 0.05));
+  return { x: f.x + inset, y: f.y + inset, width: Math.max(1, f.width - inset * 2), height: Math.max(1, f.height - inset * 2) };
+}
+
 export function hasArtboards(doc: FolioDoc): boolean {
   return (doc.artboards?.length ?? 0) > 0;
 }

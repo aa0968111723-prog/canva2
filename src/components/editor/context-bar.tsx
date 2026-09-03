@@ -3,8 +3,10 @@ import {
   AlignCenterVertical,
   AlignEndHorizontal,
   AlignEndVertical,
+  AlignHorizontalSpaceAround,
   AlignStartHorizontal,
   AlignStartVertical,
+  AlignVerticalSpaceAround,
   Copy,
   Group,
   Plus,
@@ -19,21 +21,44 @@ import { selectedObjects } from "@/lib/editor/arrange";
 import { useEditor } from "@/lib/editor/store";
 import { cn } from "@/lib/utils";
 
-export function ContextBar({ bottom }: { bottom?: boolean }) {
+const OPTION_TOOLS = new Set([
+  "pen",
+  "pencil",
+  "rect",
+  "ellipse",
+  "polygon",
+  "star",
+  "line",
+  "text",
+  "brush",
+  "pixel-pencil",
+  "eraser",
+  "gradient",
+  "fill",
+  "crop",
+  "marquee",
+  "lasso",
+  "node",
+]);
+
+export function ContextBar({ compact }: { compact?: boolean }) {
   const tool = useEditor((s) => s.tool);
   const persona = useEditor((s) => s.persona);
+  const selected = useEditor((s) => s.selectedIds.length);
+  const useful = persona === "export" || OPTION_TOOLS.has(tool) || selected > 0;
+  if (compact && !useful) return null;
   return (
     <div
       className={cn(
-        "flex h-12 shrink-0 items-center gap-2 overflow-x-auto border-hairline bg-surface px-2 no-callout",
-        bottom ? "border-t safe-bottom" : "border-b",
+        "flex items-center gap-2 overflow-x-auto px-2 no-callout",
+        compact ? "h-11 shrink-0 border-t border-hairline bg-surface" : "h-10 shrink-0 border-b border-hairline bg-surface",
       )}
       data-testid="context-bar"
     >
       <span className="shrink-0 px-1.5 font-mono text-2xs uppercase tracking-wider text-subtle">{TOOL_LABEL[tool]}</span>
       <div className="h-4 w-px shrink-0 bg-border" />
       {persona === "export" ? <ExportBits /> : null}
-      {tool === "move" || tool === "node" ? <SelectBits /> : null}
+      {tool === "move" || tool === "node" ? <SelectBits compact={compact} /> : null}
       {tool === "pen" ? <PenBits /> : null}
       {tool === "pencil" ? <PencilBits /> : null}
       {tool === "rect" || tool === "ellipse" || tool === "polygon" || tool === "star" || tool === "line" ? (
@@ -42,6 +67,9 @@ export function ContextBar({ bottom }: { bottom?: boolean }) {
       {tool === "text" ? <TextBits /> : null}
       {tool === "pen" || tool === "pencil" ? <DrawBits /> : null}
       {tool === "brush" || tool === "pixel-pencil" || tool === "eraser" ? <BrushBits /> : null}
+      {tool === "crop" ? <span className="text-2xs text-muted">裁切尚未支援</span> : null}
+      {tool === "marquee" ? <span className="text-2xs text-muted">拖出方框選取，Shift 加選</span> : null}
+      {tool === "lasso" ? <span className="text-2xs text-muted">圈選物件</span> : null}
       {tool === "gradient" || tool === "fill" ? (
         <span className="text-2xs text-muted">在物件上拖曳套用漸層，點一下填色</span>
       ) : null}
@@ -61,7 +89,7 @@ function FrameChip() {
   );
 }
 
-function SelectBits() {
+function SelectBits({ compact }: { compact?: boolean }) {
   const n = useEditor((s) => s.selectedIds.length);
   const abId = useEditor((s) => s.selectedArtboardId);
   const doc = useEditor((s) => s.doc);
@@ -72,6 +100,7 @@ function SelectBits() {
   const obj = doc && ids[0] ? selectedObjects(doc, ids)[0] : null;
   const rot = obj ? Math.round(obj.rotation) : 0;
   const boardOnly = !!board && n === 0;
+  const hit = compact ? "size-11" : "size-8";
   return (
     <>
       {persona !== "export" ? <FrameChip /> : null}
@@ -80,22 +109,22 @@ function SelectBits() {
       {!n && !board && persona !== "export" ? <span className="text-2xs text-muted">點選或拖曳</span> : null}
       {n ? (
         <>
-          <IconBtn label="左對齊" onClick={() => useEditor.getState().alignSelection("left")}>
+          <IconBtn label="左對齊" className={hit} onClick={() => useEditor.getState().alignSelection("left")}>
             <AlignStartVertical className="size-3.5" />
           </IconBtn>
-          <IconBtn label="水平置中" onClick={() => useEditor.getState().alignSelection("hcenter")}>
+          <IconBtn label="水平置中" className={hit} onClick={() => useEditor.getState().alignSelection("hcenter")}>
             <AlignCenterVertical className="size-3.5" />
           </IconBtn>
-          <IconBtn label="右對齊" onClick={() => useEditor.getState().alignSelection("right")}>
+          <IconBtn label="右對齊" className={hit} onClick={() => useEditor.getState().alignSelection("right")}>
             <AlignEndVertical className="size-3.5" />
           </IconBtn>
-          <IconBtn label="上對齊" onClick={() => useEditor.getState().alignSelection("top")}>
+          <IconBtn label="上對齊" className={hit} onClick={() => useEditor.getState().alignSelection("top")}>
             <AlignStartHorizontal className="size-3.5" />
           </IconBtn>
-          <IconBtn label="垂直置中" onClick={() => useEditor.getState().alignSelection("vcenter")}>
+          <IconBtn label="垂直置中" className={hit} onClick={() => useEditor.getState().alignSelection("vcenter")}>
             <AlignCenterHorizontal className="size-3.5" />
           </IconBtn>
-          <IconBtn label="下對齊" onClick={() => useEditor.getState().alignSelection("bottom")}>
+          <IconBtn label="下對齊" className={hit} onClick={() => useEditor.getState().alignSelection("bottom")}>
             <AlignEndHorizontal className="size-3.5" />
           </IconBtn>
           <label className="flex shrink-0 items-center gap-1.5">
@@ -103,6 +132,7 @@ function SelectBits() {
             <input
               type="number"
               value={rot}
+              aria-label="旋轉角度"
               onChange={(e) => {
                 const v = Number(e.target.value) || 0;
                 useEditor.getState().dispatch({ op: "rotateObjects", ids, rotation: v, absolute: true }, "canvas");
@@ -110,28 +140,38 @@ function SelectBits() {
               className="h-8 w-12 rounded-sm border border-border bg-elevated px-1 font-mono text-2xs tabular-nums"
             />
           </label>
-          <IconBtn label="複製" onClick={() => useEditor.getState().duplicateSelection()}>
+          {n >= 3 ? (
+            <>
+              <IconBtn label="水平分布" className={hit} onClick={() => useEditor.getState().distributeSelection("h")}>
+                <AlignHorizontalSpaceAround className="size-3.5" />
+              </IconBtn>
+              <IconBtn label="垂直分布" className={hit} onClick={() => useEditor.getState().distributeSelection("v")}>
+                <AlignVerticalSpaceAround className="size-3.5" />
+              </IconBtn>
+            </>
+          ) : null}
+          <IconBtn label="複製" className={hit} onClick={() => useEditor.getState().duplicateSelection()}>
             <Copy className="size-3.5" />
           </IconBtn>
           {n >= 2 ? (
-            <IconBtn label="群組" testId="group-selection" onClick={() => useEditor.getState().groupSelection()}>
+            <IconBtn label="群組" testId="group-selection" className={hit} onClick={() => useEditor.getState().groupSelection()}>
               <Group className="size-3.5" />
             </IconBtn>
           ) : null}
-          <IconBtn label="解組" testId="ungroup-selection" onClick={() => useEditor.getState().ungroupSelection()}>
+          <IconBtn label="解組" testId="ungroup-selection" className={hit} onClick={() => useEditor.getState().ungroupSelection()}>
             <Ungroup className="size-3.5" />
           </IconBtn>
-          <IconBtn label="刪除" onClick={() => useEditor.getState().deleteSelection()}>
+          <IconBtn label="刪除" className={hit} onClick={() => useEditor.getState().deleteSelection()}>
             <Trash2 className="size-3.5" />
           </IconBtn>
         </>
       ) : null}
       {boardOnly ? (
         <>
-          <IconBtn label="複製畫板" testId="duplicate-artboard" onClick={() => useEditor.getState().duplicateArtboard(board.id)}>
+          <IconBtn label="複製畫板" testId="duplicate-artboard" className={hit} onClick={() => useEditor.getState().duplicateArtboard(board.id)}>
             <Copy className="size-3.5" />
           </IconBtn>
-          <IconBtn label="刪除畫板" testId="delete-artboard" onClick={() => useEditor.getState().deleteArtboard(board.id)}>
+          <IconBtn label="刪除畫板" testId="delete-artboard" className={hit} onClick={() => useEditor.getState().deleteArtboard(board.id)}>
             <Trash2 className="size-3.5" />
           </IconBtn>
         </>
@@ -141,8 +181,9 @@ function SelectBits() {
           type="button"
           data-testid="add-artboard"
           aria-label="新增畫板"
+          title="新增畫板"
           onClick={() => useEditor.getState().setAddBoardOpen(true)}
-          className="flex h-8 shrink-0 items-center gap-1 rounded-md px-2 text-muted hover:bg-elevated hover:text-fg"
+          className="flex h-11 shrink-0 items-center gap-1 rounded-md px-2 text-muted hover:bg-elevated hover:text-fg"
         >
           <Plus className="size-3.5" />
           <span className="text-2xs">畫板</span>
@@ -210,6 +251,7 @@ function BindBits() {
         data-testid="bind-key"
         value={obj.bindKey ?? ""}
         placeholder="title"
+        aria-label="綁定參數"
         onChange={(e) => {
           const key = e.target.value.replace(/[^\w]/g, "");
           useEditor.getState().dispatch({ op: "updateText", id: obj.id, bindKey: key || null }, "canvas");
@@ -304,7 +346,7 @@ function ExportBits() {
       ))}
       <button
         type="button"
-        className="ml-auto h-8 shrink-0 rounded-md bg-accent px-3 text-xs font-medium text-accent-fg"
+        className="ml-auto h-11 shrink-0 rounded-md bg-accent px-3 text-xs font-medium text-accent-fg"
         onClick={() => {
           if (doc) runExport(doc, { format, scale, background: bg }, ab);
         }}
@@ -314,7 +356,7 @@ function ExportBits() {
       <button
         type="button"
         data-testid="publish-open-bar"
-        className="h-8 shrink-0 rounded-md border border-border px-3 text-xs font-medium text-fg"
+        className="h-11 shrink-0 rounded-md border border-border px-3 text-xs font-medium text-fg"
         onClick={() => useEditor.getState().setPublishOpen(true)}
       >
         發布
@@ -325,10 +367,11 @@ function ExportBits() {
 
 function Swatch({ color, title, onChange }: { color: string; title: string; onChange: (c: string) => void }) {
   return (
-    <label className="relative flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-sm border border-border" title={title}>
+    <label className="relative flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-sm border border-border" title={title}>
       <span className="absolute inset-0" style={{ background: color }} />
       <input
         type="color"
+        aria-label={title}
         value={color === "transparent" ? "#f3f1ec" : color}
         onChange={(e) => onChange(e.target.value)}
         className="absolute inset-0 cursor-pointer opacity-0"
@@ -353,7 +396,7 @@ function Slider({
   onChange: (v: number) => void;
 }) {
   return (
-    <label className="flex shrink-0 items-center gap-2">
+    <label className="flex h-11 shrink-0 items-center gap-2">
       <span className="text-2xs text-subtle">{label}</span>
       <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => onChange(Number(e.target.value))} className="folio-slider w-20" />
       <span className="w-8 font-mono text-2xs tabular-nums text-muted">{Number.isInteger(value) ? value : value.toFixed(1)}</span>
@@ -366,7 +409,7 @@ function Chip({ on, onClick, children }: { on?: boolean; onClick: () => void; ch
     <button
       type="button"
       onClick={onClick}
-      className={cn("h-8 shrink-0 rounded-sm px-2 font-mono text-2xs", on ? "bg-elevated text-fg" : "text-muted hover:bg-elevated")}
+      className={cn("h-11 shrink-0 rounded-sm px-2.5 font-mono text-2xs", on ? "bg-elevated text-fg" : "text-muted hover:bg-elevated")}
     >
       {children}
     </button>
@@ -378,19 +421,22 @@ function IconBtn({
   onClick,
   children,
   testId,
+  className,
 }: {
   label: string;
   onClick: () => void;
   children: ReactNode;
   testId?: string;
+  className?: string;
 }) {
   return (
     <button
       type="button"
       aria-label={label}
+      title={label}
       data-testid={testId}
       onClick={onClick}
-      className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted hover:bg-elevated hover:text-fg"
+      className={cn("flex size-8 shrink-0 items-center justify-center rounded-md text-muted hover:bg-elevated hover:text-fg", className)}
     >
       {children}
     </button>

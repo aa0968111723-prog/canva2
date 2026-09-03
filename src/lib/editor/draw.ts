@@ -1,9 +1,22 @@
 import type { Artboard, Fill, FolioDoc, Layer, Stroke, VecObj } from "@/lib/documents/types";
 import { PASTEBOARD } from "@/lib/documents/types";
-import { framesOf, hasArtboards, pixelKey, unionFrames } from "@/lib/documents/artboards";
-import { objBounds, polygonVerts, starVerts, withAlpha } from "@/lib/editor/geometry";
+import { artboardSafeRect, framesOf, hasArtboards, pixelKey, unionFrames } from "@/lib/documents/artboards";
+import {
+  boundsHandles,
+  objBounds,
+  objWorldBounds,
+  polygonVerts,
+  rectFromCenter,
+  rectFromCorners,
+  selectionHandles,
+  starVerts,
+  unionBounds,
+  withAlpha,
+  type Pt,
+} from "@/lib/editor/geometry";
 import { getPixelCanvas, hasPixelCanvas } from "@/lib/editor/pixel-bank";
 import type { SnapGuide } from "@/lib/editor/snap";
+import { SITE_MODE_META, sourceOfArtboard } from "@/lib/site/source";
 
 export type View = { zoom: number; panX: number; panY: number; cssW: number; cssH: number; dpr: number };
 
@@ -15,6 +28,25 @@ export type Draft =
   | { kind: "path"; points: { x: number; y: number }[]; closed: boolean }
   | { kind: "marquee"; x: number; y: number; width: number; height: number }
   | { kind: "slice"; x: number; y: number; width: number; height: number };
+
+export function shapeDraft(
+  tool: string,
+  a: Pt,
+  b: Pt,
+  constrain: boolean,
+  center: boolean,
+  sides: number,
+  corner: number,
+): Draft {
+  const r = center ? rectFromCenter(a, b, constrain) : rectFromCorners(a, b, constrain, false);
+  if (tool === "ellipse") return { kind: "ellipse", ...r };
+  if (tool === "polygon") return { kind: "polygon", ...r, sides, star: false };
+  if (tool === "star") return { kind: "polygon", ...r, sides, star: true };
+  if (tool === "line") return { kind: "line", x: a.x, y: a.y, x2: b.x, y2: b.y };
+  if (tool === "slice") return { kind: "slice", ...r };
+  if (tool === "move" || tool === "marquee" || tool === "crop") return { kind: "marquee", ...r };
+  return { kind: "rect", ...r, corner };
+}
 
 function applyFill(ctx: CanvasRenderingContext2D, fill: Fill, bx: number, by: number, bw: number, bh: number) {
   if (fill.kind === "none") {
@@ -153,6 +185,21 @@ function paintObject(ctx: CanvasRenderingContext2D, obj: VecObj, slices: boolean
     return;
   }
   const b = objBounds(obj);
+  const shadow = obj.shadow && obj.shadow.opacity > 0 ? obj.shadow : null;
+  if (shadow) {
+    ctx.save();
+    ctx.shadowOffsetX = shadow.dx;
+    ctx.shadowOffsetY = shadow.dy;
+    ctx.shadowBlur = shadow.blur;
+    ctx.shadowColor = withAlpha(shadow.color, shadow.opacity);
+    traceObj(ctx, obj);
+    if (applyFill(ctx, obj.fill, b.x, b.y, b.width, b.height) && obj.type !== "line") ctx.fill();
+    ctx.restore();
+    traceObj(ctx, obj);
+    if (applyStroke(ctx, obj.stroke)) ctx.stroke();
+    ctx.restore();
+    return;
+  }
   traceObj(ctx, obj);
   if (applyFill(ctx, obj.fill, b.x, b.y, b.width, b.height) && obj.type !== "line") ctx.fill();
   traceObj(ctx, obj);
@@ -175,13 +222,21 @@ function paperFillRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: n
   ctx.fillRect(x, y, w, h);
 }
 
-function paintSheet(ctx: CanvasRenderingContext2D, f: Artboard, zoom: number, selected: boolean) {
-  ctx.save();
-  ctx.shadowColor = "rgba(0,0,0,0.4)";
-  ctx.shadowBlur = 28 / zoom;
-  ctx.shadowOffsetY = 10 / zoom;
-  paperFillRect(ctx, f.x, f.y, f.width, f.height, f.background);
-  ctx.restore();
+function paintSheet(ctx: CanvasRenderingContext2D, f: Artboard, zoom: number, selected: boolean, hole?: boolean) {
+  if (hole) {
+    ctx.save();
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.fillStyle = "#000";
+    ctx.fillRect(f.x, f.y, f.width, f.height);
+    ctx.restore();
+  } else {
+    ctx.save();
+    ctx.shadowColor = "rgba(0,0,0,0.4)";
+    ctx.shadowBlur = 28 / zoom;
+    ctx.shadowOffsetY = 10 / zoom;
+    paperFillRect(ctx, f.x, f.y, f.width, f.height, f.background);
+    ctx.restore();
+  }
   ctx.save();
   ctx.strokeStyle = selected ? "rgba(197,204,214,0.95)" : "rgba(0,0,0,0.18)";
   ctx.lineWidth = (selected ? 2 : 1) / zoom;
@@ -209,7 +264,7 @@ function paintLayer(ctx: CanvasRenderingContext2D, layer: Layer, doc: FolioDoc, 
   ctx.restore();
 }
 
-function paintLabels(ctx: CanvasRenderingContext2D, frames: Artboard[], selectedId: string | null, zoom: number) {
+function paintLabels(ctx: CanvasRenderingContext2D, doc: FolioDoc, frames: Artboard[], selectedId: string | null, zoom: number) {
   ctx.save();
   ctx.font = `${12 / zoom}px "Instrument Sans", sans-serif`;
   ctx.textBaseline = "bottom";
@@ -217,7 +272,9 @@ function paintLabels(ctx: CanvasRenderingContext2D, frames: Artboard[], selected
   for (const f of frames) {
     if (!f.name) continue;
     ctx.fillStyle = f.id === selectedId ? "#ececec" : "#9a9aa2";
-    ctx.fillText(f.name, f.x, f.y - 8 / zoom);
+    const src = sourceOfArtboard(doc, f);
+    const suffix = src ? `  · ${SITE_MODE_META[src.mode].short}` : f.sourceUrl ? "  · 網站" : "";
+    ctx.fillText(`${f.name}${suffix}`, f.x, f.y - 8 / zoom);
   }
   ctx.restore();
 }
@@ -265,6 +322,10 @@ function paintCenterGuides(ctx: CanvasRenderingContext2D, frames: Artboard[], zo
     ctx.moveTo(f.x, my);
     ctx.lineTo(f.x + f.width, my);
     ctx.stroke();
+    const safe = artboardSafeRect(f);
+    ctx.strokeStyle = "rgba(197,204,214,0.22)";
+    ctx.strokeRect(safe.x, safe.y, safe.width, safe.height);
+    ctx.strokeStyle = "rgba(197,204,214,0.38)";
   }
   ctx.restore();
 }
@@ -319,41 +380,82 @@ function paintDraft(ctx: CanvasRenderingContext2D, draft: Draft, zoom: number) {
   ctx.restore();
 }
 
+function paintBox(ctx: CanvasRenderingContext2D, obj: VecObj, zoom: number, withHandles: boolean) {
+  const b = objBounds(obj);
+  const c = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+  ctx.save();
+  if (obj.rotation) {
+    ctx.translate(c.x, c.y);
+    ctx.rotate((obj.rotation * Math.PI) / 180);
+    ctx.translate(-c.x, -c.y);
+  }
+  ctx.strokeRect(b.x, b.y, b.width, b.height);
+  ctx.restore();
+  if (!withHandles) return;
+  paintHandleSet(ctx, selectionHandles(obj, zoom), zoom);
+}
+
+function paintHandleSet(
+  ctx: CanvasRenderingContext2D,
+  handles: { name: string; pt: { x: number; y: number } }[],
+  zoom: number,
+) {
+  const hs = 8 / zoom;
+  const top = handles.find((x) => x.name === "n");
+  const rot = handles.find((x) => x.name === "rotate");
+  if (top && rot) {
+    ctx.beginPath();
+    ctx.moveTo(top.pt.x, top.pt.y);
+    ctx.lineTo(rot.pt.x, rot.pt.y);
+    ctx.stroke();
+  } else if (rot) {
+    const mid = handles.find((x) => x.name === "start") ?? handles.find((x) => x.name === "end");
+    if (mid) {
+      ctx.beginPath();
+      ctx.moveTo(mid.pt.x, mid.pt.y);
+      ctx.lineTo(rot.pt.x, rot.pt.y);
+      ctx.stroke();
+    }
+  }
+  if (rot) {
+    ctx.beginPath();
+    ctx.arc(rot.pt.x, rot.pt.y, 5 / zoom, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  for (const h of handles) {
+    if (h.name === "rotate") continue;
+    ctx.beginPath();
+    if (h.name === "start" || h.name === "end") {
+      ctx.arc(h.pt.x, h.pt.y, 5 / zoom, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.fillRect(h.pt.x - hs / 2, h.pt.y - hs / 2, hs, hs);
+      ctx.strokeRect(h.pt.x - hs / 2, h.pt.y - hs / 2, hs, hs);
+    }
+  }
+}
+
 function paintSelection(ctx: CanvasRenderingContext2D, doc: FolioDoc, ids: string[], zoom: number) {
+  if (!ids.length) return;
   ctx.save();
   ctx.strokeStyle = "rgba(197,204,214,0.95)";
   ctx.fillStyle = "#ececec";
   ctx.lineWidth = 1 / zoom;
-  const hs = 8 / zoom;
+  const selected: VecObj[] = [];
   for (const l of doc.layers) {
     for (const obj of l.objects) {
-      if (!ids.includes(obj.id)) continue;
-      const b = objBounds(obj);
-      ctx.strokeRect(b.x, b.y, b.width, b.height);
-      const c = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
-      const pts = [
-        [b.x, b.y],
-        [b.x + b.width, b.y],
-        [b.x, b.y + b.height],
-        [b.x + b.width, b.y + b.height],
-        [c.x, b.y],
-        [c.x, b.y + b.height],
-        [b.x, c.y],
-        [b.x + b.width, c.y],
-      ];
-      for (const [x, y] of pts) {
-        ctx.fillRect(x! - hs / 2, y! - hs / 2, hs, hs);
-        ctx.strokeRect(x! - hs / 2, y! - hs / 2, hs, hs);
-      }
-      ctx.beginPath();
-      ctx.moveTo(c.x, b.y);
-      ctx.lineTo(c.x, b.y - 18 / zoom);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(c.x, b.y - 18 / zoom, 5 / zoom, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+      if (ids.includes(obj.id)) selected.push(obj);
     }
+  }
+  if (selected.length > 1) {
+    for (const obj of selected) paintBox(ctx, obj, zoom, false);
+    const u = unionBounds(selected.map(objWorldBounds));
+    ctx.strokeRect(u.x, u.y, u.width, u.height);
+    paintHandleSet(ctx, boundsHandles(u, zoom), zoom);
+  } else if (selected[0]) {
+    paintBox(ctx, selected[0], zoom, true);
   }
   ctx.restore();
 }
@@ -420,7 +522,11 @@ export function drawWorkspace(
 
   const frames = framesOf(doc);
   if (boards) {
-    for (const f of frames) paintSheet(ctx, f, zoom, f.id === opts.selectedArtboardId);
+    for (const f of frames) {
+      const src = sourceOfArtboard(doc, f);
+      const hole = !!src;
+      paintSheet(ctx, f, zoom, f.id === opts.selectedArtboardId, hole);
+    }
   } else {
     const page = frames[0]!;
     paintSheet(ctx, page, zoom, false);
@@ -438,10 +544,10 @@ export function drawWorkspace(
   ctx.save();
   ctx.translate(panX, panY);
   ctx.scale(zoom, zoom);
-  if (boards && !opts.preview) paintLabels(ctx, frames, opts.selectedArtboardId ?? null, zoom);
+  if (boards && !opts.preview) paintLabels(ctx, doc, frames, opts.selectedArtboardId ?? null, zoom);
   if (opts.draft) paintDraft(ctx, opts.draft, zoom);
   if (!opts.preview) {
-    if (opts.selectedArtboardId && boards) {
+    if (opts.selectedArtboardId && boards && !opts.selectedIds.length) {
       const f = frames.find((a) => a.id === opts.selectedArtboardId);
       if (f) paintArtboardHandles(ctx, f, zoom);
     }

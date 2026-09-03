@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { Plus } from "lucide-react";
 import { hasArtboards } from "@/lib/documents/artboards";
 import type { Artboard, FolioDoc } from "@/lib/documents/types";
+import { sourceOfArtboard, SITE_MODE_META } from "@/lib/site/source";
 import { rasterizeRegion } from "@/lib/editor/draw";
 import { useEditor } from "@/lib/editor/store";
 import { cn } from "@/lib/utils";
@@ -37,7 +38,9 @@ export function ArtboardStrip() {
           )}
         >
           <Thumb doc={doc} board={b} selected={selected === b.id} tick={tick} />
-          <span className="max-w-16 truncate font-mono text-micro text-muted">{b.name}</span>
+          <span className="max-w-16 truncate font-mono text-micro text-muted">
+            {doc && sourceOfArtboard(doc, b) ? `${SITE_MODE_META[sourceOfArtboard(doc, b)!.mode].short} · ${b.name}` : b.name}
+          </span>
         </button>
       ))}
       <button

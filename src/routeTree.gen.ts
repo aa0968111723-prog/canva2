@@ -10,13 +10,63 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as MockHostRouteImport } from './routes/mock-host'
+import { Route as MockMcpRouteImport } from './routes/mock-mcp'
+import { Route as MockSiteRouteImport } from './routes/mock-site'
+import { Route as PreviewSiteRouteImport } from './routes/preview-site'
+import { Route as SdkRouteImport } from './routes/sdk'
+import { Route as ApiHealthRouteImport } from './routes/api.health'
+import { Route as ApiReadyRouteImport } from './routes/api.ready'
+import { Route as ApiSelftestRouteImport } from './routes/api.selftest'
 import { Route as EditIdRouteImport } from './routes/edit.$id'
 import { Route as EmbedIdRouteImport } from './routes/embed.$id'
 import { Route as McpIdRouteImport } from './routes/mcp.$id'
+import { Route as StudioIdRouteImport } from './routes/studio.$id'
+import { Route as ApiSdkCapabilityRouteImport } from './routes/api.sdk.capability'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MockHostRoute = MockHostRouteImport.update({
+  id: '/mock-host',
+  path: '/mock-host',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MockMcpRoute = MockMcpRouteImport.update({
+  id: '/mock-mcp',
+  path: '/mock-mcp',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MockSiteRoute = MockSiteRouteImport.update({
+  id: '/mock-site',
+  path: '/mock-site',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const PreviewSiteRoute = PreviewSiteRouteImport.update({
+  id: '/preview-site',
+  path: '/preview-site',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SdkRoute = SdkRouteImport.update({
+  id: '/sdk',
+  path: '/sdk',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiHealthRoute = ApiHealthRouteImport.update({
+  id: '/api/health',
+  path: '/api/health',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiReadyRoute = ApiReadyRouteImport.update({
+  id: '/api/ready',
+  path: '/api/ready',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiSelftestRoute = ApiSelftestRouteImport.update({
+  id: '/api/selftest',
+  path: '/api/selftest',
   getParentRoute: () => rootRouteImport,
 } as any)
 const EditIdRoute = EditIdRouteImport.update({
@@ -34,39 +84,132 @@ const McpIdRoute = McpIdRouteImport.update({
   path: '/mcp/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
+const StudioIdRoute = StudioIdRouteImport.update({
+  id: '/studio/$id',
+  path: '/studio/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiSdkCapabilityRoute = ApiSdkCapabilityRouteImport.update({
+  id: '/api/sdk/capability',
+  path: '/api/sdk/capability',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/mock-host': typeof MockHostRoute
+  '/mock-mcp': typeof MockMcpRoute
+  '/mock-site': typeof MockSiteRoute
+  '/preview-site': typeof PreviewSiteRoute
+  '/sdk': typeof SdkRoute
+  '/api/health': typeof ApiHealthRoute
+  '/api/ready': typeof ApiReadyRoute
+  '/api/selftest': typeof ApiSelftestRoute
   '/edit/$id': typeof EditIdRoute
   '/embed/$id': typeof EmbedIdRoute
   '/mcp/$id': typeof McpIdRoute
+  '/studio/$id': typeof StudioIdRoute
+  '/api/sdk/capability': typeof ApiSdkCapabilityRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/mock-host': typeof MockHostRoute
+  '/mock-mcp': typeof MockMcpRoute
+  '/mock-site': typeof MockSiteRoute
+  '/preview-site': typeof PreviewSiteRoute
+  '/sdk': typeof SdkRoute
+  '/api/health': typeof ApiHealthRoute
+  '/api/ready': typeof ApiReadyRoute
+  '/api/selftest': typeof ApiSelftestRoute
   '/edit/$id': typeof EditIdRoute
   '/embed/$id': typeof EmbedIdRoute
   '/mcp/$id': typeof McpIdRoute
+  '/studio/$id': typeof StudioIdRoute
+  '/api/sdk/capability': typeof ApiSdkCapabilityRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/mock-host': typeof MockHostRoute
+  '/mock-mcp': typeof MockMcpRoute
+  '/mock-site': typeof MockSiteRoute
+  '/preview-site': typeof PreviewSiteRoute
+  '/sdk': typeof SdkRoute
+  '/api/health': typeof ApiHealthRoute
+  '/api/ready': typeof ApiReadyRoute
+  '/api/selftest': typeof ApiSelftestRoute
   '/edit/$id': typeof EditIdRoute
   '/embed/$id': typeof EmbedIdRoute
   '/mcp/$id': typeof McpIdRoute
+  '/studio/$id': typeof StudioIdRoute
+  '/api/sdk/capability': typeof ApiSdkCapabilityRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/edit/$id' | '/embed/$id' | '/mcp/$id'
+  fullPaths:
+    | '/'
+    | '/mock-host'
+    | '/mock-mcp'
+    | '/mock-site'
+    | '/preview-site'
+    | '/sdk'
+    | '/api/health'
+    | '/api/ready'
+    | '/api/selftest'
+    | '/edit/$id'
+    | '/embed/$id'
+    | '/mcp/$id'
+    | '/studio/$id'
+    | '/api/sdk/capability'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/edit/$id' | '/embed/$id' | '/mcp/$id'
-  id: '__root__' | '/' | '/edit/$id' | '/embed/$id' | '/mcp/$id'
+  to:
+    | '/'
+    | '/mock-host'
+    | '/mock-mcp'
+    | '/mock-site'
+    | '/preview-site'
+    | '/sdk'
+    | '/api/health'
+    | '/api/ready'
+    | '/api/selftest'
+    | '/edit/$id'
+    | '/embed/$id'
+    | '/mcp/$id'
+    | '/studio/$id'
+    | '/api/sdk/capability'
+  id:
+    | '__root__'
+    | '/'
+    | '/mock-host'
+    | '/mock-mcp'
+    | '/mock-site'
+    | '/preview-site'
+    | '/sdk'
+    | '/api/health'
+    | '/api/ready'
+    | '/api/selftest'
+    | '/edit/$id'
+    | '/embed/$id'
+    | '/mcp/$id'
+    | '/studio/$id'
+    | '/api/sdk/capability'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  MockHostRoute: typeof MockHostRoute
+  MockMcpRoute: typeof MockMcpRoute
+  MockSiteRoute: typeof MockSiteRoute
+  PreviewSiteRoute: typeof PreviewSiteRoute
+  SdkRoute: typeof SdkRoute
+  ApiHealthRoute: typeof ApiHealthRoute
+  ApiReadyRoute: typeof ApiReadyRoute
+  ApiSelftestRoute: typeof ApiSelftestRoute
   EditIdRoute: typeof EditIdRoute
   EmbedIdRoute: typeof EmbedIdRoute
   McpIdRoute: typeof McpIdRoute
+  StudioIdRoute: typeof StudioIdRoute
+  ApiSdkCapabilityRoute: typeof ApiSdkCapabilityRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -76,6 +219,62 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/mock-host': {
+      id: '/mock-host'
+      path: '/mock-host'
+      fullPath: '/mock-host'
+      preLoaderRoute: typeof MockHostRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/mock-mcp': {
+      id: '/mock-mcp'
+      path: '/mock-mcp'
+      fullPath: '/mock-mcp'
+      preLoaderRoute: typeof MockMcpRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/mock-site': {
+      id: '/mock-site'
+      path: '/mock-site'
+      fullPath: '/mock-site'
+      preLoaderRoute: typeof MockSiteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/preview-site': {
+      id: '/preview-site'
+      path: '/preview-site'
+      fullPath: '/preview-site'
+      preLoaderRoute: typeof PreviewSiteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/sdk': {
+      id: '/sdk'
+      path: '/sdk'
+      fullPath: '/sdk'
+      preLoaderRoute: typeof SdkRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/health': {
+      id: '/api/health'
+      path: '/api/health'
+      fullPath: '/api/health'
+      preLoaderRoute: typeof ApiHealthRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/ready': {
+      id: '/api/ready'
+      path: '/api/ready'
+      fullPath: '/api/ready'
+      preLoaderRoute: typeof ApiReadyRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/selftest': {
+      id: '/api/selftest'
+      path: '/api/selftest'
+      fullPath: '/api/selftest'
+      preLoaderRoute: typeof ApiSelftestRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/edit/$id': {
@@ -99,14 +298,38 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof McpIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/studio/$id': {
+      id: '/studio/$id'
+      path: '/studio/$id'
+      fullPath: '/studio/$id'
+      preLoaderRoute: typeof StudioIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/sdk/capability': {
+      id: '/api/sdk/capability'
+      path: '/api/sdk/capability'
+      fullPath: '/api/sdk/capability'
+      preLoaderRoute: typeof ApiSdkCapabilityRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  MockHostRoute: MockHostRoute,
+  MockMcpRoute: MockMcpRoute,
+  MockSiteRoute: MockSiteRoute,
+  PreviewSiteRoute: PreviewSiteRoute,
+  SdkRoute: SdkRoute,
+  ApiHealthRoute: ApiHealthRoute,
+  ApiReadyRoute: ApiReadyRoute,
+  ApiSelftestRoute: ApiSelftestRoute,
   EditIdRoute: EditIdRoute,
   EmbedIdRoute: EmbedIdRoute,
   McpIdRoute: McpIdRoute,
+  StudioIdRoute: StudioIdRoute,
+  ApiSdkCapabilityRoute: ApiSdkCapabilityRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

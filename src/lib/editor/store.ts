@@ -1,15 +1,20 @@
 import { create } from "zustand";
 import type {
   Artboard,
+  ComponentDef,
   DesignToken,
+  ExternalSource,
   Fill,
   FolioDoc,
   Layer,
   StudioId,
   Stroke,
+  TextStyle,
   ToolId,
   VecObj,
   Persona,
+  SiteMode,
+  SiteViewport,
 } from "@/lib/documents/types";
 import { DEFAULT_FILL, DEFAULT_STROKE } from "@/lib/documents/types";
 import { cloneDoc, createDoc, createFromPreset, makeLayer, nextName } from "@/lib/documents/factory";
@@ -28,15 +33,20 @@ import {
 import { applyCommand } from "@/lib/commands/apply";
 import { parseCommand } from "@/lib/commands/parse";
 import { runCommand } from "@/lib/commands/run";
-import type { CommandRecord, CommandResult, CommandSource } from "@/lib/commands/types";
+import type { CommandRecord, CommandResult, CommandSource, FolioCommand, ImportSiteCommand } from "@/lib/commands/types";
+import { applyConstraints } from "@/lib/design/constraints";
 import { toolsInPersona } from "@/lib/editor/catalog";
 import { thumbnailDataUrl } from "@/lib/editor/draw";
 import { translateObj } from "@/lib/editor/geometry";
 import { toCurves, cloneTree } from "@/lib/editor/convert";
+import { shouldMergeNudge } from "@/lib/editor/history-merge";
+import { requestCanvasPaint } from "@/lib/editor/paint-bus";
+import { selectableOnArtboard } from "@/lib/editor/select";
 import { alignDeltas, distributeDeltas, selectedObjects, type AlignEdge } from "@/lib/editor/arrange";
 import { effectiveMods, type KeyMods, type ModId } from "@/lib/editor/mods";
 import { loadWorkspacePrefs, saveWorkspacePrefs } from "@/lib/editor/prefs";
 import type { SnapGuide } from "@/lib/editor/snap";
+import { getBridgeHost } from "@/lib/site/bridge/host";
 import {
   cloneImageData,
   copyPixelCanvas,
@@ -47,7 +57,7 @@ import {
 import { uid } from "@/lib/utils";
 import { roundPx, unitToPx } from "@/lib/units";
 import { publishDocument } from "@/lib/publish/actions";
-import { fetchWebsiteMeta } from "@/lib/publish/website";
+import { fetchWebsiteMeta, fetchWebsiteProbe } from "@/lib/publish/website";
 
 type Hist = {
   label: string;
@@ -55,7 +65,48 @@ type Hist = {
   background: string;
   artboards: Artboard[];
   tokens: DesignToken[];
+  styles: TextStyle[];
+  components: ComponentDef[];
+  sources: ExternalSource[];
   pixels?: Record<string, ImageData>;
+};
+
+export type DesignProposal = {
+  id: string;
+  title: string;
+  summary: string;
+  commands: FolioCommand[];
+  affectedIds: string[];
+  previewAfter: string;
+  source: CommandSource;
+};
+
+export type ImportWebsiteInput = {
+  url?: string;
+  mode?: SiteMode;
+  name?: string;
+  title?: string;
+  viewport?: SiteViewport;
+  width?: number;
+  height?: number;
+  background?: string;
+  zoom?: number;
+  interactive?: boolean;
+  notes?: string;
+  snapshotImage?: string;
+  reconstruct?: boolean;
+  patch?: {
+    mode?: SiteMode;
+    name?: string;
+    viewport?: SiteViewport;
+    width?: number;
+    height?: number;
+    background?: string;
+    zoom?: number;
+    interactive?: boolean;
+    notes?: string;
+    snapshotImage?: string | null;
+  };
 };
 
 export type SaveState = "saved" | "saving" | "unsaved" | "error";
@@ -100,6 +151,9 @@ function snapshot(doc: FolioDoc, withPixels: boolean): Hist {
     background: doc.background,
     artboards: structuredClone(doc.artboards ?? []),
     tokens: structuredClone(doc.tokens ?? []),
+    styles: structuredClone(doc.styles ?? []),
+    components: structuredClone(doc.components ?? []),
+    sources: structuredClone(doc.sources ?? []),
     pixels: withPixels ? pixels : undefined,
   };
 }
@@ -114,6 +168,9 @@ function restoreHist(doc: FolioDoc, h: Hist): FolioDoc {
     background: h.background,
     artboards: h.artboards.length ? structuredClone(h.artboards) : undefined,
     tokens: structuredClone(h.tokens),
+    styles: structuredClone(h.styles ?? []),
+    components: structuredClone(h.components ?? []),
+    sources: structuredClone(h.sources ?? []),
   };
 }
 
@@ -173,6 +230,9 @@ type EditorState = {
   pencilSculpt: boolean;
   commandLog: CommandRecord[];
   lastCommand: CommandRecord | null;
+  proposal: DesignProposal | null;
+  proposalDoc: FolioDoc | null;
+  proposalPreview: boolean;
 
   load: (id: string) => Promise<void>;
   close: () => Promise<void>;
@@ -202,6 +262,7 @@ type EditorState = {
   duplicateSelection: (dx?: number, dy?: number) => void;
   copySelection: () => void;
   pasteClipboard: () => void;
+  cutSelection: () => void;
   groupSelection: () => void;
   ungroupSelection: () => void;
   convertSelection: () => void;
@@ -209,6 +270,10 @@ type EditorState = {
   sendToBack: () => void;
   alignSelection: (edge: AlignEdge) => void;
   distributeSelection: (axis: "h" | "v") => void;
+  nudgeSelection: (dx: number, dy: number) => void;
+  selectAll: () => void;
+  toggleSelectionLock: () => void;
+  toggleSelectionVisible: () => void;
   toggleModLock: (id: ModId) => void;
   setHeldMods: (ids: ModId[]) => void;
   setKeys: (keys: Partial<KeyMods>) => void;
@@ -235,7 +300,9 @@ type EditorState = {
   rehomeSelection: () => void;
   setAddBoardOpen: (v: boolean) => void;
   setPublishOpen: (v: boolean) => void;
-  importWebsite: (url: string) => Promise<CommandResult>;
+  importWebsite: (urlOrInput: string | ImportWebsiteInput) => Promise<CommandResult>;
+  updateWebsite: (sourceId: string, patch: NonNullable<ImportWebsiteInput["patch"]>) => CommandResult;
+  patchSourceLive: (sourceId: string, patch: Partial<ExternalSource>) => void;
   publishNow: (name?: string) => Promise<CommandResult>;
   undo: () => void;
   redo: () => void;
@@ -246,6 +313,9 @@ type EditorState = {
   ensurePixelLayer: () => string;
   nudgeTick: () => void;
   patchLive: (fn: (obj: VecObj) => VecObj) => void;
+  applyProposal: () => CommandResult | null;
+  rejectProposal: () => void;
+  setProposalPreview: (v: boolean) => void;
 };
 
 const prefs = typeof window !== "undefined" ? loadWorkspacePrefs() : {};
@@ -332,6 +402,9 @@ export const useEditor = create<EditorState>((set, get) => ({
   pencilSculpt: false,
   commandLog: [],
   lastCommand: null,
+  proposal: null,
+  proposalDoc: null,
+  proposalPreview: false,
 
   load: async (id) => {
     const epoch = ++editorEpoch;
@@ -390,7 +463,7 @@ export const useEditor = create<EditorState>((set, get) => ({
     if (epoch !== editorEpoch) return;
     const ids = new Set(get().doc?.layers.filter((l) => l.kind === "pixel").map((l) => l.id) ?? []);
     disposeMissing(ids);
-    set({ doc: null, status: "idle", selectedIds: [], selectedArtboardId: null, past: [], future: [], heldMods: [] });
+    set({ doc: null, status: "idle", selectedIds: [], selectedArtboardId: null, past: [], future: [], heldMods: [], proposal: null, proposalDoc: null, proposalPreview: false });
   },
 
   setPersona: (p) => {
@@ -598,6 +671,26 @@ export const useEditor = create<EditorState>((set, get) => ({
       error: result.error?.message,
       source,
     };
+    if (parsed.command.op === "proposeChanges") {
+      push(rec);
+      if (result.ok) {
+        const commands = parsed.command.commands;
+        set({
+          proposal: {
+            id: recId,
+            title: parsed.command.title,
+            summary: parsed.command.summary ?? "",
+            commands,
+            affectedIds: result.affectedIds,
+            previewAfter: result.after,
+            source,
+          },
+          proposalDoc: result.doc ?? null,
+          proposalPreview: true,
+        });
+      }
+      return result;
+    }
     if (!result.ok || !result.doc) {
       push(rec);
       return result;
@@ -700,6 +793,11 @@ export const useEditor = create<EditorState>((set, get) => ({
     if (copies.length) set({ selectedIds: copies });
   },
 
+  cutSelection: () => {
+    get().copySelection();
+    get().deleteSelection();
+  },
+
   groupSelection: () => {
     const ids = get().selectedIds;
     if (ids.length < 2) return;
@@ -775,6 +873,49 @@ export const useEditor = create<EditorState>((set, get) => ({
       const d = deltas.get(o.id);
       return d ? translateObj(o, d.x, d.y) : o;
     });
+  },
+
+  nudgeSelection: (dx, dy) => {
+    const doc = get().doc;
+    if (!doc || (!dx && !dy)) return;
+    const ids = selectedObjects(doc, get().selectedIds)
+      .filter((o) => !o.locked)
+      .map((o) => o.id);
+    if (!ids.length) return;
+    const last = get().lastCommand;
+    if (shouldMergeNudge(last, ids, Date.now())) {
+      const idSet = new Set(ids);
+      get().patchLive((o) => (idSet.has(o.id) ? translateObj(o, dx, dy) : o));
+      get().markDirty();
+      if (last) set({ lastCommand: { ...last, at: Date.now() } });
+      return;
+    }
+    get().dispatch({ op: "moveObjects", ids, dx, dy }, "shortcut");
+  },
+
+  selectAll: () => {
+    const doc = get().doc;
+    if (!doc) return;
+    set({ selectedIds: selectableOnArtboard(doc, get().selectedArtboardId) });
+  },
+
+  toggleSelectionLock: () => {
+    const doc = get().doc;
+    const ids = new Set(get().selectedIds);
+    if (!doc || !ids.size) return;
+    const objs = selectedObjects(doc, [...ids]);
+    const next = !objs.every((o) => o.locked);
+    get().updateObjects("鎖定", (o) => (ids.has(o.id) ? { ...o, locked: next } : o));
+  },
+
+  toggleSelectionVisible: () => {
+    const doc = get().doc;
+    const ids = new Set(get().selectedIds);
+    if (!doc || !ids.size) return;
+    const objs = selectedObjects(doc, [...ids]);
+    const next = !objs.every((o) => o.visible);
+    get().updateObjects("隱藏", (o) => (ids.has(o.id) ? { ...o, visible: next } : o));
+    if (!next) set({ selectedIds: [] });
   },
 
   toggleModLock: (id) =>
@@ -878,7 +1019,11 @@ export const useEditor = create<EditorState>((set, get) => ({
       const rest = { ...patch };
       delete rest.x;
       delete rest.y;
-      return { ...moved, artboards: (moved.artboards ?? []).map((a) => (a.id === id ? { ...a, ...rest } : a)) };
+      const frames = (moved.artboards ?? []).map((a) => (a.id === id ? { ...a, ...rest } : a));
+      const nextBoard = frames.find((a) => a.id === id);
+      const withFrames = { ...moved, artboards: frames };
+      if (!nextBoard) return withFrames;
+      return applyConstraints(withFrames, src, nextBoard);
     });
   },
   duplicateArtboard: (id) => {
@@ -949,16 +1094,15 @@ export const useEditor = create<EditorState>((set, get) => ({
   setAddBoardOpen: (v) => set({ addBoardOpen: v }),
   setPublishOpen: (v) => set({ publishOpen: v }),
 
-  importWebsite: async (url) => {
+  importWebsite: async (urlOrInput) => {
     const doc = get().doc;
     if (!doc) {
       return { ok: false, op: "importSite", label: "匯入網站", before: "", after: "", affectedIds: [], error: { code: "no_doc", message: "沒有開啟的文件" } };
     }
-    try {
-      const meta = await fetchWebsiteMeta({ data: { url } });
-      return get().dispatch({ op: "importSite", ...meta }, "canvas");
-    } catch (e) {
-      const message = e instanceof Error ? e.message : "無法抓取網站";
+    const input: ImportWebsiteInput = typeof urlOrInput === "string" ? { url: urlOrInput } : urlOrInput;
+    const url = input.url?.trim() ?? "";
+    const mode = input.mode;
+    const fail = (message: string): CommandResult => {
       const rec: CommandRecord = {
         id: uid(),
         at: Date.now(),
@@ -973,7 +1117,95 @@ export const useEditor = create<EditorState>((set, get) => ({
       };
       set((s) => ({ commandLog: [...s.commandLog, rec].slice(-40), lastCommand: rec }));
       return { ok: false, op: "importSite", label: "匯入網站", before: "", after: "", affectedIds: [], error: { code: "io", message } };
+    };
+    try {
+      const allowOrigin = typeof window !== "undefined" ? window.location.origin : undefined;
+      const cmd: ImportSiteCommand = {
+        op: "importSite",
+        url,
+        mode,
+        name: input.name,
+        title: input.title,
+        viewport: input.viewport,
+        width: input.width,
+        height: input.height,
+        background: input.background,
+        zoom: input.zoom,
+        interactive: input.interactive,
+        notes: input.notes,
+        snapshotImage: input.snapshotImage,
+        reconstruct: input.reconstruct,
+      };
+      if (url && (mode === "live" || mode === "cooperative")) {
+        const probe = await fetchWebsiteProbe({ data: { url, allowOrigin } });
+        cmd.url = probe.sanitizedUrl;
+        cmd.title = input.title || input.name || probe.title;
+        cmd.description = probe.description;
+        cmd.themeColor = probe.themeColor;
+        cmd.headings = probe.headings;
+        cmd.colors = probe.colors;
+        cmd.frameStatus = probe.frame;
+      } else if (url && !input.snapshotImage && !mode) {
+        const meta = await fetchWebsiteMeta({ data: { url, allowOrigin } });
+        cmd.url = meta.url;
+        cmd.title = meta.title;
+        cmd.description = meta.description;
+        cmd.themeColor = meta.themeColor;
+        cmd.headings = meta.headings;
+        cmd.colors = meta.colors;
+      } else if (url && mode === "snapshot" && !input.snapshotImage) {
+        return fail("Snapshot 模式需要上傳截圖或設計稿，不會去截跨來源 iframe。");
+      }
+      const result = get().dispatch(cmd, "canvas");
+      const live = get().doc;
+      const artboardId = typeof result.result?.artboardId === "string" ? result.result.artboardId : undefined;
+      if (result.ok && input.snapshotImage && artboardId && live) {
+        const layer = live.layers.find((l) => l.kind === "pixel" && l.pixelsByBoard?.[artboardId]);
+        if (layer) {
+          const board = live.artboards?.find((a) => a.id === artboardId);
+          try {
+            await hydrateFromUrl(pixelKey(layer.id, artboardId), input.snapshotImage, board?.width ?? 390, board?.height ?? 640);
+          } catch {
+            /* image still stored on the layer */
+          }
+          requestCanvasPaint();
+        }
+      }
+      if (result.ok && artboardId) {
+        const host = typeof document !== "undefined" ? document.querySelector("[data-canvas-host]") : null;
+        const r = host?.getBoundingClientRect();
+        if (r) get().focusArtboard(artboardId, r.width, r.height);
+      }
+      return result;
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "無法抓取網站");
     }
+  },
+
+  updateWebsite: (sourceId, patch) => {
+    const result = get().dispatch({ op: "updateSite", sourceId, patch }, "canvas");
+    if (result.ok && typeof patch.snapshotImage === "string") {
+      const live = get().doc;
+      const board = live?.artboards?.find((a) => a.sourceId === sourceId);
+      const layer = live?.layers.find((l) => l.kind === "pixel" && board && l.pixelsByBoard?.[board.id]);
+      if (layer && board) {
+        void hydrateFromUrl(pixelKey(layer.id, board.id), patch.snapshotImage, board.width, board.height).then(() =>
+          requestCanvasPaint(),
+        );
+      }
+    }
+    return result;
+  },
+
+  patchSourceLive: (sourceId, patch) => {
+    const doc = get().doc;
+    if (!doc) return;
+    set({
+      doc: {
+        ...doc,
+        sources: (doc.sources ?? []).map((s) => (s.id === sourceId ? { ...s, ...patch, id: s.id, kind: "website", updatedAt: Date.now() } : s)),
+      },
+    });
   },
 
   publishNow: async (name) => {
@@ -1047,7 +1279,10 @@ export const useEditor = create<EditorState>((set, get) => ({
     get().addLayer("pixel");
     return get().activeLayerId ?? "";
   },
-  nudgeTick: () => set({ tick: get().tick + 1 }),
+  nudgeTick: () => {
+    requestCanvasPaint();
+    set({ tick: get().tick + 1 });
+  },
   patchLive: (fn) => {
     const doc = get().doc;
     if (!doc) return;
@@ -1058,6 +1293,32 @@ export const useEditor = create<EditorState>((set, get) => ({
       },
     });
   },
+  applyProposal: () => {
+    const p = get().proposal;
+    if (!p) return null;
+    const doc = get().doc;
+    for (const src of doc?.sources ?? []) {
+      const host = getBridgeHost(src.id);
+      if (!host) continue;
+      for (const ch of host.changes()) {
+        if (ch.source === "site" && ch.phase === "preview") host.confirm(ch.id);
+      }
+    }
+    set({ proposal: null, proposalDoc: null, proposalPreview: false });
+    return get().dispatch({ op: "batch", commands: p.commands, label: p.title }, p.source);
+  },
+  rejectProposal: () => {
+    const doc = get().doc;
+    for (const src of doc?.sources ?? []) {
+      const host = getBridgeHost(src.id);
+      if (!host) continue;
+      for (const ch of host.changes()) {
+        if (ch.source === "site" && ch.phase === "preview") host.reject(ch.id, "編輯器拒絕");
+      }
+    }
+    set({ proposal: null, proposalDoc: null, proposalPreview: false });
+  },
+  setProposalPreview: (v) => set({ proposalPreview: v }),
 }));
 
 export function liveMods() {

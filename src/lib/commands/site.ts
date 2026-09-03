@@ -1,3 +1,5 @@
+import { hostnameOf } from "@/lib/site/url";
+
 export type SiteExtract = {
   url: string;
   title: string;
@@ -7,9 +9,9 @@ export type SiteExtract = {
   colors: string[];
 };
 
+export { hostnameOf, publicHttpUrl, sanitizeSiteUrl, isSensitiveQueryKey } from "@/lib/site/url";
+
 const HEX = /#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b/g;
-const PRIVATE =
-  /^(localhost|127\.|10\.|0\.0\.0\.0|169\.254\.|192\.168\.|::1|\[::1\])|\.local$/i;
 
 function decodeEntities(s: string) {
   return s
@@ -39,25 +41,6 @@ function expandHex(h: string) {
   const raw = h.replace("#", "");
   if (raw.length === 3) return `#${raw.split("").map((c) => c + c).join("")}`.toLowerCase();
   return `#${raw.toLowerCase()}`;
-}
-
-export function publicHttpUrl(raw: string): { ok: true; url: URL } | { ok: false; message: string } {
-  let url: URL;
-  try {
-    url = new URL(raw.trim());
-  } catch {
-    return { ok: false, message: "網址無效" };
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return { ok: false, message: "只接受 http 或 https 網址" };
-  }
-  const host = url.hostname;
-  if (!host) return { ok: false, message: "網址沒有主機名稱" };
-  if (PRIVATE.test(host) || host === "0" || /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)) {
-    return { ok: false, message: "不能抓取本機或私有網址" };
-  }
-  if (url.username || url.password) return { ok: false, message: "網址不能含帳密" };
-  return { ok: true, url };
 }
 
 export function extractSite(html: string, url: string): SiteExtract {
@@ -90,12 +73,4 @@ export function extractSite(html: string, url: string): SiteExtract {
     headings,
     colors: colors.slice(0, 6),
   };
-}
-
-function hostnameOf(url: string) {
-  try {
-    return new URL(url).hostname || "網站";
-  } catch {
-    return "網站";
-  }
 }

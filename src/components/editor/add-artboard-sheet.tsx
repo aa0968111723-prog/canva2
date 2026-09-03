@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
-import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { ImportSiteForm } from "@/components/editor/import-site-form";
 import { ADD_BOARD_PRESETS } from "@/lib/documents/artboards";
 import { type SizePreset } from "@/lib/documents/presets";
 import { pxToUnit, unitToPx, type Unit } from "@/lib/units";
 import { cn } from "@/lib/utils";
-import { useEditor } from "@/lib/editor/store";
 
 const UNITS: { id: Unit; label: string }[] = [
   { id: "px", label: "px" },
@@ -28,8 +27,6 @@ export function AddArtboardSheet({ open, onClose, onAdd }: Props) {
   const [height, setHeight] = useState(1080);
   const [dpi, setDpi] = useState(72);
   const [name, setName] = useState("");
-  const [siteUrl, setSiteUrl] = useState("");
-  const [importing, setImporting] = useState(false);
 
   const px = useMemo(
     () => ({ w: Math.round(unitToPx(width, unit, dpi)), h: Math.round(unitToPx(height, unit, dpi)) }),
@@ -40,7 +37,6 @@ export function AddArtboardSheet({ open, onClose, onAdd }: Props) {
     if (!open) return;
     setMode("size");
     setName("");
-    setSiteUrl("");
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
@@ -99,7 +95,7 @@ export function AddArtboardSheet({ open, onClose, onAdd }: Props) {
             <button
               type="button"
               onClick={() => setMode("size")}
-              className={cn("h-9 flex-1 rounded-sm text-sm font-medium", mode === "size" ? "bg-surface text-fg" : "text-muted")}
+              className={cn("h-11 flex-1 rounded-sm text-sm font-medium", mode === "size" ? "bg-surface text-fg" : "text-muted")}
             >
               尺寸
             </button>
@@ -107,7 +103,7 @@ export function AddArtboardSheet({ open, onClose, onAdd }: Props) {
               type="button"
               data-testid="board-preset-custom"
               onClick={() => setMode("custom")}
-              className={cn("h-9 flex-1 rounded-sm text-sm font-medium", mode === "custom" ? "bg-surface text-fg" : "text-muted")}
+              className={cn("h-11 flex-1 rounded-sm text-sm font-medium", mode === "custom" ? "bg-surface text-fg" : "text-muted")}
             >
               自訂
             </button>
@@ -115,7 +111,7 @@ export function AddArtboardSheet({ open, onClose, onAdd }: Props) {
               type="button"
               data-testid="board-import-site"
               onClick={() => setMode("site")}
-              className={cn("h-9 flex-1 rounded-sm text-sm font-medium", mode === "site" ? "bg-surface text-fg" : "text-muted")}
+              className={cn("h-11 flex-1 rounded-sm text-sm font-medium", mode === "site" ? "bg-surface text-fg" : "text-muted")}
             >
               網站
             </button>
@@ -137,44 +133,7 @@ export function AddArtboardSheet({ open, onClose, onAdd }: Props) {
               ))}
             </div>
           ) : mode === "site" ? (
-            <form
-              className="flex flex-col gap-4"
-              onSubmit={async (e) => {
-                e.preventDefault();
-                const url = siteUrl.trim();
-                if (!url) return;
-                setImporting(true);
-                try {
-                  const result = await useEditor.getState().importWebsite(url);
-                  if (!result.ok) {
-                    toast.error(result.error?.message ?? "匯入失敗");
-                    return;
-                  }
-                  toast.success(result.after);
-                  onClose();
-                } finally {
-                  setImporting(false);
-                }
-              }}
-            >
-              <label>
-                <span className="mb-1.5 block text-2xs font-medium uppercase tracking-wider text-subtle">公開網址</span>
-                <Input
-                  value={siteUrl}
-                  placeholder="https://example.com"
-                  onChange={(e) => setSiteUrl(e.target.value)}
-                  data-testid="import-site-url"
-                  autoCapitalize="off"
-                  autoCorrect="off"
-                />
-              </label>
-              <p className="text-sm leading-relaxed text-muted">
-                會抓取標題、說明與配色，做成一張可編輯的視覺稿畫板。抓不到就會告訴你原因，不會假裝成功。
-              </p>
-              <Button type="submit" data-testid="import-site-run" className="h-12 w-full" disabled={importing || !siteUrl.trim()}>
-                {importing ? "抓取中…" : "匯入網站"}
-              </Button>
-            </form>
+            <ImportSiteForm onDone={onClose} />
           ) : (
             <form
               className="flex flex-col gap-4"

@@ -1,4 +1,10 @@
-import { COMMAND_ALIASES, COMMAND_OPS, type CommandError, type FolioCommand } from "@/lib/commands/types";
+import { COMMAND_ALIASES, COMMAND_OPS, type CommandError, type FolioCommand, type ImportSiteCommand } from "@/lib/commands/types";
+import { TOKEN_KINDS } from "@/lib/design/tokens";
+import type { TokenKind } from "@/lib/documents/types";
+
+export const MAX_TEXT_CHARS = 20_000;
+export const MAX_SNAPSHOT_CHARS = 1_200_000;
+export const MAX_HTML_CHARS = 400_000;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
@@ -45,6 +51,25 @@ function needIds(raw: Record<string, unknown>, extra?: string) {
   const ids = idsOf(raw.ids) ?? (typeof raw.id === "string" ? [raw.id] : null);
   if (!ids) throw new Error(extra ?? "缺少 ids");
   return ids;
+}
+
+function parseNested(raw: unknown): FolioCommand {
+  const parsed = parseCommand(raw);
+  if (!parsed.ok) throw new Error(parsed.error.message);
+  if (parsed.command.op === "batch" || parsed.command.op === "proposeChanges" || parsed.command.op === "publish") {
+    throw new Error(`不可巢狀 ${parsed.command.op}`);
+  }
+  return parsed.command;
+}
+
+function parseNestedList(raw: unknown): FolioCommand[] {
+  if (!Array.isArray(raw) || !raw.length) throw new Error("缺少 commands");
+  return raw.map(parseNested);
+}
+
+function tokenKindOf(v: unknown): TokenKind {
+  if (typeof v === "string" && (TOKEN_KINDS as string[]).includes(v)) return v as TokenKind;
+  throw new Error("token.kind 必須是 color、font、type、spacing、radius 或 shadow");
 }
 
 function build(op: FolioCommand["op"], raw: Record<string, unknown>): FolioCommand {
@@ -101,6 +126,9 @@ function build(op: FolioCommand["op"], raw: Record<string, unknown>): FolioComma
       const ids = idsOf(raw.ids);
       const id = typeof raw.id === "string" ? raw.id : undefined;
       if (!ids && !id) throw new Error("缺少 id");
+      if (typeof raw.text === "string" && raw.text.length > MAX_TEXT_CHARS) {
+        throw new Error(`文字太長（最多 ${MAX_TEXT_CHARS} 字）`);
+      }
       return {
         op,
         id,
@@ -111,6 +139,8 @@ function build(op: FolioCommand["op"], raw: Record<string, unknown>): FolioComma
         fontWeight: raw.fontWeight == null ? undefined : (num(raw.fontWeight) ?? undefined),
         fontFamily: typeof raw.fontFamily === "string" ? raw.fontFamily : undefined,
         align: raw.align === "left" || raw.align === "center" || raw.align === "right" ? raw.align : undefined,
+        letterSpacing: raw.letterSpacing == null ? undefined : (num(raw.letterSpacing) ?? undefined),
+        lineHeight: raw.lineHeight == null ? undefined : (num(raw.lineHeight) ?? undefined),
       };
     }
     case "updateColor": {
@@ -128,17 +158,141 @@ function build(op: FolioCommand["op"], raw: Record<string, unknown>): FolioComma
       if (!isRecord(raw.token)) throw new Error("缺少 token");
       const t = raw.token;
       if (typeof t.name !== "string" || !t.name) throw new Error("token.name 必填");
-      if (t.kind !== "color" && t.kind !== "font" && t.kind !== "spacing") throw new Error("token.kind 必須是 color、font 或 spacing");
+      const kind = tokenKindOf(t.kind);
       if (typeof t.value !== "string") throw new Error("token.value 必填");
       return {
         op,
         token: {
           id: typeof t.id === "string" && t.id ? t.id : t.name,
           name: t.name,
-          kind: t.kind,
+          kind,
           value: t.value,
         },
         replaceUsage: raw.replaceUsage !== false,
+      };
+    }
+    case "applyToken": {
+      if (typeof raw.tokenId !== "string" || !raw.tokenId) throw new Error("缺少 tokenId");
+      const target =
+        raw.target === "fill" ||
+        raw.target === "stroke" ||
+        raw.target === "radius" ||
+        raw.target === "shadow" ||
+        raw.target === "font" ||
+        raw.target === "type" ||
+        raw.target === "auto"
+          ? raw.target
+          : undefined;
+      return { op, ids: needIds(raw), tokenId: raw.tokenId, target };
+    }
+    case "createStyle": {
+      const objectId = typeof raw.objectId === "string" ? raw.objectId : typeof raw.id === "string" ? raw.id : "";
+      if (!objectId) throw new Error("缺少 objectId");
+      return { op, objectId, name: typeof raw.name === "string" ? raw.name : undefined };
+    }
+    case "applyStyle": {
+      if (typeof raw.styleId !== "string" || !raw.styleId) throw new Error("缺少 styleId");
+      return { op, ids: needIds(raw), styleId: raw.styleId };
+    }
+    case "updateStyle": {
+      if (!isRecord(raw.style)) throw new Error("缺少 style");
+      const s = raw.style;
+      if (typeof s.id !== "string" || !s.id) throw new Error("style.id 必填");
+      if (typeof s.name !== "string" || !s.name) throw new Error("style.name 必填");
+      if (typeof s.fontFamily !== "string") throw new Error("style.fontFamily 必填");
+      const fontSize = num(s.fontSize);
+      const fontWeight = num(s.fontWeight);
+      const lineHeight = num(s.lineHeight);
+      const letterSpacing = num(s.letterSpacing);
+      if (fontSize == null || fontWeight == null || lineHeight == null || letterSpacing == null) {
+        throw new Error("style 字級欄位不完整");
+      }
+      return {
+        op,
+        style: {
+          id: s.id,
+          name: s.name,
+          fontFamily: s.fontFamily,
+          fontSize,
+          fontWeight,
+          lineHeight,
+          letterSpacing,
+          align: s.align === "left" || s.align === "center" || s.align === "right" ? s.align : undefined,
+          color: typeof s.color === "string" ? s.color : undefined,
+          fillTokenId: typeof s.fillTokenId === "string" ? s.fillTokenId : undefined,
+        },
+        replaceUsage: raw.replaceUsage !== false,
+      };
+    }
+    case "createComponent":
+      return { op, ids: needIds(raw), name: typeof raw.name === "string" ? raw.name : undefined };
+    case "instantiateComponent": {
+      if (typeof raw.componentId !== "string" || !raw.componentId) throw new Error("缺少 componentId");
+      return {
+        op,
+        componentId: raw.componentId,
+        variantId: typeof raw.variantId === "string" ? raw.variantId : undefined,
+        x: raw.x == null ? undefined : (num(raw.x) ?? undefined),
+        y: raw.y == null ? undefined : (num(raw.y) ?? undefined),
+        artboardId: raw.artboardId === null || typeof raw.artboardId === "string" ? (raw.artboardId as string | null) : undefined,
+      };
+    }
+    case "addVariant": {
+      if (typeof raw.componentId !== "string" || !raw.componentId) throw new Error("缺少 componentId");
+      return {
+        op,
+        componentId: raw.componentId,
+        ids: needIds(raw),
+        name: typeof raw.name === "string" ? raw.name : undefined,
+      };
+    }
+    case "setVariant": {
+      if (typeof raw.variantId !== "string" || !raw.variantId) throw new Error("缺少 variantId");
+      return { op, ids: needIds(raw), variantId: raw.variantId };
+    }
+    case "insertTemplate": {
+      const template = raw.template;
+      if (
+        template !== "poster" &&
+        template !== "social" &&
+        template !== "hero" &&
+        template !== "card" &&
+        template !== "button" &&
+        template !== "nav" &&
+        template !== "info"
+      ) {
+        throw new Error("template 必須是 poster、social、hero、card、button、nav 或 info");
+      }
+      return {
+        op,
+        template,
+        artboardId: raw.artboardId === null || typeof raw.artboardId === "string" ? (raw.artboardId as string | null) : undefined,
+      };
+    }
+    case "setConstraints": {
+      if (!isRecord(raw.constraints)) throw new Error("缺少 constraints");
+      const h = raw.constraints.horizontal;
+      const v = raw.constraints.vertical;
+      const hOk = h === "left" || h === "right" || h === "left-right" || h === "center" || h === "scale";
+      const vOk = v === "top" || v === "bottom" || v === "top-bottom" || v === "center" || v === "scale";
+      if (!hOk || !vOk) throw new Error("constraints 值不正確");
+      return { op, ids: needIds(raw), constraints: { horizontal: h, vertical: v } };
+    }
+    case "ensureSystem":
+      return { op };
+    case "batch":
+      return {
+        op,
+        commands: parseNestedList(raw.commands),
+        label: typeof raw.label === "string" ? raw.label : undefined,
+      };
+    case "proposeChanges": {
+      if (typeof raw.title !== "string" || !raw.title.trim()) throw new Error("缺少 title");
+      return {
+        op,
+        title: raw.title.trim(),
+        summary: typeof raw.summary === "string" ? raw.summary : undefined,
+        commands: parseNestedList(raw.commands),
       };
     }
     case "createArtboard": {
@@ -157,16 +311,73 @@ function build(op: FolioCommand["op"], raw: Record<string, unknown>): FolioComma
       };
     }
     case "importSite": {
-      if (typeof raw.url !== "string" || !raw.url.trim()) throw new Error("缺少 url");
+      const mode = raw.mode;
+      const siteMode = mode === "live" || mode === "snapshot" || mode === "cooperative" ? mode : undefined;
+      const viewport = raw.viewport;
+      const siteViewport =
+        viewport === "desktop" || viewport === "tablet" || viewport === "phone" || viewport === "custom" ? viewport : undefined;
+      const url = typeof raw.url === "string" ? raw.url.trim() : "";
+      const snapshotImage = typeof raw.snapshotImage === "string" ? raw.snapshotImage : undefined;
+      if (!url && !snapshotImage) throw new Error("缺少 url");
+      if (snapshotImage && snapshotImage.length > MAX_SNAPSHOT_CHARS) {
+        throw new Error("截圖太大，請壓縮後再上傳");
+      }
+      if (typeof raw.html === "string" && raw.html.length > MAX_HTML_CHARS) {
+        throw new Error("HTML 太大");
+      }
       return {
         op,
-        url: raw.url.trim(),
+        url,
         html: typeof raw.html === "string" ? raw.html : undefined,
         title: typeof raw.title === "string" ? raw.title : undefined,
         themeColor: typeof raw.themeColor === "string" ? raw.themeColor : undefined,
         headings: Array.isArray(raw.headings) ? raw.headings.filter((x): x is string => typeof x === "string") : undefined,
         colors: Array.isArray(raw.colors) ? raw.colors.filter((x): x is string => typeof x === "string") : undefined,
         description: typeof raw.description === "string" ? raw.description : undefined,
+        mode: siteMode,
+        viewport: siteViewport,
+        width: num(raw.width) ?? undefined,
+        height: num(raw.height) ?? undefined,
+        background: typeof raw.background === "string" ? raw.background : undefined,
+        zoom: num(raw.zoom) ?? undefined,
+        interactive: typeof raw.interactive === "boolean" ? raw.interactive : undefined,
+        notes: typeof raw.notes === "string" ? raw.notes : undefined,
+        snapshotImage,
+        name: typeof raw.name === "string" ? raw.name : undefined,
+        reconstruct: typeof raw.reconstruct === "boolean" ? raw.reconstruct : undefined,
+        frameStatus: raw.frameStatus && typeof raw.frameStatus === "object" ? (raw.frameStatus as ImportSiteCommand["frameStatus"]) : undefined,
+      };
+    }
+    case "updateSite": {
+      if (typeof raw.sourceId !== "string" || !raw.sourceId.trim()) throw new Error("缺少 sourceId");
+      const patchRaw = isRecord(raw.patch) ? raw.patch : raw;
+      const mode = patchRaw.mode;
+      const viewport = patchRaw.viewport;
+      return {
+        op,
+        sourceId: raw.sourceId.trim(),
+        patch: {
+          mode: mode === "live" || mode === "snapshot" || mode === "cooperative" ? mode : undefined,
+          name: typeof patchRaw.name === "string" ? patchRaw.name : undefined,
+          viewport: viewport === "desktop" || viewport === "tablet" || viewport === "phone" || viewport === "custom" ? viewport : undefined,
+          width: num(patchRaw.width) ?? undefined,
+          height: num(patchRaw.height) ?? undefined,
+          background: typeof patchRaw.background === "string" ? patchRaw.background : undefined,
+          zoom: num(patchRaw.zoom) ?? undefined,
+          interactive: typeof patchRaw.interactive === "boolean" ? patchRaw.interactive : undefined,
+          notes: typeof patchRaw.notes === "string" ? patchRaw.notes : undefined,
+          snapshotImage: patchRaw.snapshotImage === null ? null : typeof patchRaw.snapshotImage === "string" ? patchRaw.snapshotImage : undefined,
+          frameStatus: patchRaw.frameStatus && typeof patchRaw.frameStatus === "object" ? (patchRaw.frameStatus as ImportSiteCommand["frameStatus"]) : undefined,
+          coopStatus:
+            patchRaw.coopStatus === "unknown" ||
+            patchRaw.coopStatus === "waiting" ||
+            patchRaw.coopStatus === "connected" ||
+            patchRaw.coopStatus === "denied" ||
+            patchRaw.coopStatus === "offline"
+              ? patchRaw.coopStatus
+              : undefined,
+          coopSelectedId: patchRaw.coopSelectedId === null ? null : typeof patchRaw.coopSelectedId === "string" ? patchRaw.coopSelectedId : undefined,
+        },
       };
     }
     case "publish":

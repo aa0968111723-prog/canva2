@@ -5,7 +5,11 @@ import { runExport } from "@/lib/editor/export-doc";
 import { objBounds } from "@/lib/editor/geometry";
 import { useEditor } from "@/lib/editor/store";
 import type { Fill } from "@/lib/documents/types";
+import { sourceOfArtboard, SITE_MODE_META } from "@/lib/site/source";
 import { cn } from "@/lib/utils";
+import { DesignSystemPanel } from "@/components/editor/design-system-panel";
+import { AuditPanel } from "@/components/editor/audit-panel";
+import { McpPanel } from "@/components/editor/mcp-panel";
 
 export function StudioPanel() {
   const pinned = useEditor((s) => s.pinnedStudio);
@@ -22,12 +26,15 @@ export function StudioPanel() {
         {pinned === "transform" && <TransformPanel />}
         {pinned === "navigator" && <NavigatorPanel />}
         {pinned === "history" && <HistoryPanel />}
+        {pinned === "system" && <DesignSystemPanel />}
+        {pinned === "audit" && <AuditPanel />}
+        {pinned === "mcp" && <McpPanel />}
       </div>
     </aside>
   );
 }
 
-function LayersPanel() {
+export function LayersPanel() {
   const doc = useEditor((s) => s.doc);
   const active = useEditor((s) => s.activeLayerId);
   const persona = useEditor((s) => s.persona);
@@ -44,23 +51,23 @@ function LayersPanel() {
             key={l.id}
             className={cn("flex items-center gap-1 rounded-md px-1 py-1", active === l.id ? "bg-elevated" : "hover:bg-elevated/50")}
           >
-            <button type="button" className="flex size-8 items-center justify-center text-subtle" onClick={() => useEditor.getState().updateLayer(l.id, { visible: !l.visible })}>
+            <button type="button" className="flex size-11 items-center justify-center text-subtle" onClick={() => useEditor.getState().updateLayer(l.id, { visible: !l.visible })} aria-label={l.visible ? "隱藏圖層" : "顯示圖層"}>
               {l.visible ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
             </button>
-            <button type="button" className="flex size-8 items-center justify-center text-subtle" onClick={() => useEditor.getState().updateLayer(l.id, { locked: !l.locked })}>
+            <button type="button" className="flex size-11 items-center justify-center text-subtle" onClick={() => useEditor.getState().updateLayer(l.id, { locked: !l.locked })} aria-label={l.locked ? "解鎖圖層" : "鎖定圖層"}>
               {l.locked ? <Lock className="size-3.5" /> : <LockOpen className="size-3.5" />}
             </button>
             <button type="button" className="min-w-0 flex-1 truncate text-left text-xs" onClick={() => useEditor.getState().setActiveLayer(l.id)}>
               {l.name}
               <span className="ml-1 font-mono text-micro text-subtle">{l.kind === "pixel" ? "PX" : "V"}</span>
             </button>
-            <button type="button" className="flex size-8 items-center justify-center text-subtle" onClick={() => useEditor.getState().moveLayer(l.id, 1)}>
+            <button type="button" className="flex size-11 items-center justify-center text-subtle" onClick={() => useEditor.getState().moveLayer(l.id, 1)} aria-label="上移圖層">
               <ChevronUp className="size-3.5" />
             </button>
-            <button type="button" className="flex size-8 items-center justify-center text-subtle" onClick={() => useEditor.getState().moveLayer(l.id, -1)}>
+            <button type="button" className="flex size-11 items-center justify-center text-subtle" onClick={() => useEditor.getState().moveLayer(l.id, -1)} aria-label="下移圖層">
               <ChevronDown className="size-3.5" />
             </button>
-            <button type="button" className="flex size-8 items-center justify-center text-subtle hover:text-danger" onClick={() => useEditor.getState().removeLayer(l.id)}>
+            <button type="button" className="flex size-11 items-center justify-center text-subtle hover:text-danger" onClick={() => useEditor.getState().removeLayer(l.id)} aria-label="刪除圖層">
               <Trash2 className="size-3.5" />
             </button>
           </li>
@@ -71,7 +78,7 @@ function LayersPanel() {
   );
 }
 
-function ExportBlock() {
+export function ExportBlock() {
   const format = useEditor((s) => s.exportFormat);
   const scale = useEditor((s) => s.exportScale);
   const bg = useEditor((s) => s.exportBg);
@@ -82,7 +89,12 @@ function ExportBlock() {
     <div className="mt-4 flex flex-col gap-3 border-t border-hairline pt-3">
       <Row label="格式">
         {(["png", "jpg", "svg"] as const).map((f) => (
-          <Chip key={f} on={format === f} onClick={() => useEditor.getState().setExport({ exportFormat: f })}>
+          <Chip
+            key={f}
+            on={format === f}
+            testId={`export-format-${f}`}
+            onClick={() => useEditor.getState().setExport({ exportFormat: f })}
+          >
             {f.toUpperCase()}
           </Chip>
         ))}
@@ -129,7 +141,7 @@ function ExportBlock() {
   );
 }
 
-function ColorPanel() {
+export function ColorPanel() {
   const fill = useEditor((s) => s.fill);
   const stroke = useEditor((s) => s.stroke);
   const target = useEditor((s) => s.colorTarget);
@@ -181,14 +193,18 @@ function ColorPanel() {
         className="h-9 rounded-md border border-border text-xs text-fg hover:bg-elevated"
         onClick={() => {
           const st = useEditor.getState();
+          const id = `color-${color.replace("#", "")}`;
           st.dispatch(
             {
               op: "updateToken",
-              token: { id: `color-${color.replace("#", "")}`, name: color, kind: "color", value: color },
+              token: { id, name: color, kind: "color", value: color },
               replaceUsage: false,
             },
             "canvas",
           );
+          if (st.selectedIds.length) {
+            st.dispatch({ op: "applyToken", ids: st.selectedIds, tokenId: id, target: st.colorTarget }, "canvas");
+          }
         }}
       >
         存成顏色 token
@@ -198,9 +214,9 @@ function ColorPanel() {
   );
 }
 
-function TokenList() {
-  const tokens = useEditor((s) => s.doc?.tokens ?? []);
-  if (!tokens.length) return null;
+export function TokenList() {
+  const tokens = useEditor((s) => s.doc?.tokens);
+  if (!tokens?.length) return null;
   return (
     <div className="flex flex-col gap-1 border-t border-hairline pt-3">
       <p className="text-2xs font-medium uppercase tracking-wider text-subtle">Tokens</p>
@@ -208,12 +224,12 @@ function TokenList() {
         <button
           key={t.id}
           type="button"
-          className="flex h-8 items-center justify-between rounded-sm px-2 text-left text-xs hover:bg-elevated"
+          className="flex h-11 items-center justify-between rounded-sm px-2 text-left text-xs hover:bg-elevated"
           onClick={() => {
             if (t.kind !== "color") return;
             const st = useEditor.getState();
             if (st.selectedIds.length) {
-              st.dispatch({ op: "updateColor", ids: st.selectedIds, target: st.colorTarget, color: t.value }, "canvas");
+              st.dispatch({ op: "applyToken", ids: st.selectedIds, tokenId: t.id, target: st.colorTarget }, "canvas");
             }
           }}
         >
@@ -225,7 +241,7 @@ function TokenList() {
   );
 }
 
-function StrokePanel() {
+export function StrokePanel() {
   const stroke = useEditor((s) => s.stroke);
   return (
     <div className="flex flex-col gap-3">
@@ -241,7 +257,7 @@ function StrokePanel() {
   );
 }
 
-function TransformPanel() {
+export function TransformPanel() {
   const doc = useEditor((s) => s.doc);
   const ids = useEditor((s) => s.selectedIds);
   const abId = useEditor((s) => s.selectedArtboardId);
@@ -288,7 +304,7 @@ function TransformPanel() {
   );
 }
 
-function NavigatorPanel() {
+export function NavigatorPanel() {
   const zoom = useEditor((s) => s.zoom);
   const doc = useEditor((s) => s.doc);
   const selected = useEditor((s) => s.selectedArtboardId);
@@ -324,7 +340,7 @@ function NavigatorPanel() {
             <button
               type="button"
               data-testid="add-artboard-nav"
-              className="flex size-8 items-center justify-center rounded-md text-muted hover:bg-elevated hover:text-fg"
+              className="flex size-11 items-center justify-center rounded-md text-muted hover:bg-elevated hover:text-fg"
               onClick={() => useEditor.getState().setAddBoardOpen(true)}
               aria-label="新增畫板"
             >
@@ -334,7 +350,7 @@ function NavigatorPanel() {
           {boards.map((b) => (
             <div
               key={b.id}
-              className={cn("flex h-9 items-center gap-1 rounded-md px-1", selected === b.id ? "bg-elevated text-fg" : "text-muted hover:bg-elevated/60")}
+              className={cn("flex h-11 items-center gap-1 rounded-md px-1", selected === b.id ? "bg-elevated text-fg" : "text-muted hover:bg-elevated/60")}
             >
               <button
                 type="button"
@@ -347,22 +363,25 @@ function NavigatorPanel() {
                 }}
                 className="flex min-w-0 flex-1 items-center justify-between px-1 text-left text-xs"
               >
-                <span className="truncate">{b.name}</span>
+                <span className="truncate">
+                  {sourceOfArtboard(doc!, b) ? `${SITE_MODE_META[sourceOfArtboard(doc!, b)!.mode].short} · ` : ""}
+                  {b.name}
+                </span>
                 <span className="ml-2 font-mono text-micro text-subtle">
                   {Math.round(b.width)}×{Math.round(b.height)}
                 </span>
               </button>
-              <button type="button" aria-label="複製畫板" className="flex size-7 shrink-0 items-center justify-center rounded-sm text-subtle hover:text-fg" onClick={() => useEditor.getState().duplicateArtboard(b.id)}>
-                <Copy className="size-3" />
+              <button type="button" aria-label="複製畫板" className="flex size-11 shrink-0 items-center justify-center rounded-sm text-subtle hover:text-fg" onClick={() => useEditor.getState().duplicateArtboard(b.id)}>
+                <Copy className="size-3.5" />
               </button>
               <button
                 type="button"
                 aria-label="刪除畫板"
-                className="flex size-7 shrink-0 items-center justify-center rounded-sm text-subtle hover:text-danger disabled:opacity-30"
+                className="flex size-11 shrink-0 items-center justify-center rounded-sm text-subtle hover:text-danger disabled:opacity-30"
                 disabled={boards.length <= 1}
                 onClick={() => useEditor.getState().deleteArtboard(b.id)}
               >
-                <Trash2 className="size-3" />
+                <Trash2 className="size-3.5" />
               </button>
             </div>
           ))}
@@ -374,7 +393,7 @@ function NavigatorPanel() {
   );
 }
 
-function HistoryPanel() {
+export function HistoryPanel() {
   const past = useEditor((s) => s.past);
   const future = useEditor((s) => s.future);
   const log = useEditor((s) => s.commandLog);
@@ -406,6 +425,7 @@ function HistoryPanel() {
           ))}
         </ul>
       ) : null}
+      {!log.length && !past.length ? <p className="text-sm text-muted">尚無指令。畫布操作與 MCP 呼叫會列在這裡。</p> : null}
     </div>
   );
 }
@@ -419,9 +439,9 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-function Chip({ on, onClick, children }: { on?: boolean; onClick: () => void; children: ReactNode }) {
+function Chip({ on, onClick, children, testId }: { on?: boolean; onClick: () => void; children: ReactNode; testId?: string }) {
   return (
-    <button type="button" onClick={onClick} className={cn("h-8 rounded-sm px-2 font-mono text-2xs", on ? "bg-elevated text-fg" : "text-muted hover:bg-elevated")}>
+    <button type="button" data-testid={testId} onClick={onClick} className={cn("h-11 rounded-sm px-2 font-mono text-2xs", on ? "bg-elevated text-fg" : "text-muted hover:bg-elevated")}>
       {children}
     </button>
   );
@@ -429,7 +449,7 @@ function Chip({ on, onClick, children }: { on?: boolean; onClick: () => void; ch
 
 function Mini({ onClick, children, disabled }: { onClick: () => void; children: ReactNode; disabled?: boolean }) {
   return (
-    <button type="button" disabled={disabled} onClick={onClick} className="flex h-8 flex-1 items-center justify-center gap-1 rounded-md bg-elevated px-2 text-2xs text-fg disabled:opacity-40">
+    <button type="button" disabled={disabled} onClick={onClick} className="flex h-11 flex-1 items-center justify-center gap-1 rounded-md bg-elevated px-2 text-2xs text-fg disabled:opacity-40">
       {children}
     </button>
   );
@@ -460,7 +480,7 @@ function Num({
         max={max}
         step={step}
         onChange={(e) => onChange(Number(e.target.value))}
-        className="h-8 w-24 rounded-sm border border-border bg-elevated px-2 font-mono text-2xs tabular-nums"
+        className="h-11 w-24 rounded-sm border border-border bg-elevated px-2 font-mono text-2xs tabular-nums"
       />
     </label>
   );

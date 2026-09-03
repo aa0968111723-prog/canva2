@@ -1,49 +1,55 @@
 import type { FolioDoc } from "@/lib/documents/types";
-import { framesOf } from "@/lib/documents/artboards";
-import { objBounds, type Bounds, type Pt } from "@/lib/editor/geometry";
+import { artboardSafeRect, framesOf } from "@/lib/documents/artboards";
+import { objWorldBounds, type Bounds, type Pt } from "@/lib/editor/geometry";
 
 export type SnapGuide = { axis: "x" | "y"; at: number };
 
 const THRESH = 8;
 
-export function snapPoint(doc: FolioDoc, p: Pt, zoom: number, excludeIds: string[], includeFrames = true): Pt {
-  const t = THRESH / zoom;
+function collectAxes(doc: FolioDoc, excludeIds: string[], includeFrames: boolean) {
   const xs: number[] = [];
   const ys: number[] = [];
   if (includeFrames) {
     for (const f of framesOf(doc)) {
       xs.push(f.x, f.x + f.width / 2, f.x + f.width);
       ys.push(f.y, f.y + f.height / 2, f.y + f.height);
+      const safe = artboardSafeRect(f);
+      xs.push(safe.x, safe.x + safe.width / 2, safe.x + safe.width);
+      ys.push(safe.y, safe.y + safe.height / 2, safe.y + safe.height);
     }
   }
+  const skip = new Set(excludeIds);
   for (const l of doc.layers) {
     if (l.kind !== "vector") continue;
     for (const o of l.objects) {
-      if (excludeIds.includes(o.id)) continue;
-      const b = objBounds(o);
+      if (skip.has(o.id) || !o.visible) continue;
+      const b = objWorldBounds(o);
       xs.push(b.x, b.x + b.width / 2, b.x + b.width);
       ys.push(b.y, b.y + b.height / 2, b.y + b.height);
     }
   }
-  let x = p.x;
-  let y = p.y;
-  let bestX = t;
-  let bestY = t;
-  for (const v of xs) {
-    const d = Math.abs(p.x - v);
-    if (d < bestX) {
-      bestX = d;
-      x = v;
+  return { xs, ys };
+}
+
+function nearest(value: number, candidates: number[], thresh: number) {
+  let best = thresh;
+  let at = value;
+  for (const v of candidates) {
+    const d = Math.abs(value - v);
+    if (d < best) {
+      best = d;
+      at = v;
     }
   }
-  for (const v of ys) {
-    const d = Math.abs(p.y - v);
-    if (d < bestY) {
-      bestY = d;
-      y = v;
-    }
-  }
-  return { x, y };
+  return { at, delta: at - value, hit: best < thresh };
+}
+
+export function snapPoint(doc: FolioDoc, p: Pt, zoom: number, excludeIds: string[], includeFrames = true): Pt {
+  const t = THRESH / zoom;
+  const { xs, ys } = collectAxes(doc, excludeIds, includeFrames);
+  const x = nearest(p.x, xs, t);
+  const y = nearest(p.y, ys, t);
+  return { x: x.hit ? x.at : p.x, y: y.hit ? y.at : p.y };
 }
 
 export function snapBounds(
@@ -53,13 +59,21 @@ export function snapBounds(
   excludeIds: string[],
   includeFrames = true,
 ): { bounds: Bounds; guides: SnapGuide[] } {
-  const tl = snapPoint(doc, { x: b.x, y: b.y }, zoom, excludeIds, includeFrames);
-  const br = snapPoint(doc, { x: b.x + b.width, y: b.y + b.height }, zoom, excludeIds, includeFrames);
-  const dx = Math.abs(tl.x - b.x) <= Math.abs(br.x - (b.x + b.width)) ? tl.x - b.x : br.x - (b.x + b.width);
-  const dy = Math.abs(tl.y - b.y) <= Math.abs(br.y - (b.y + b.height)) ? tl.y - b.y : br.y - (b.y + b.height);
+  const t = THRESH / zoom;
+  const { xs, ys } = collectAxes(doc, excludeIds, includeFrames);
+  const left = nearest(b.x, xs, t);
+  const right = nearest(b.x + b.width, xs, t);
+  const cx = nearest(b.x + b.width / 2, xs, t);
+  const top = nearest(b.y, ys, t);
+  const bottom = nearest(b.y + b.height, ys, t);
+  const cy = nearest(b.y + b.height / 2, ys, t);
+  const xCand = [left, right, cx].filter((c) => c.hit).sort((a, b2) => Math.abs(a.delta) - Math.abs(b2.delta));
+  const yCand = [top, bottom, cy].filter((c) => c.hit).sort((a, b2) => Math.abs(a.delta) - Math.abs(b2.delta));
+  const dx = xCand[0]?.delta ?? 0;
+  const dy = yCand[0]?.delta ?? 0;
   const guides: SnapGuide[] = [];
-  if (Math.abs(dx) < THRESH / zoom) guides.push({ axis: "x", at: b.x + dx });
-  if (Math.abs(dy) < THRESH / zoom) guides.push({ axis: "y", at: b.y + dy });
+  if (xCand[0]) guides.push({ axis: "x", at: xCand[0].at });
+  if (yCand[0]) guides.push({ axis: "y", at: yCand[0].at });
   return { bounds: { ...b, x: b.x + dx, y: b.y + dy }, guides };
 }
 

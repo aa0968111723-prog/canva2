@@ -1,5 +1,5 @@
 import type { FolioDoc, VecObj } from "@/lib/documents/types";
-import { objBounds, type Bounds } from "@/lib/editor/geometry";
+import { objWorldBounds, type Bounds } from "@/lib/editor/geometry";
 
 export type AlignEdge = "left" | "right" | "top" | "bottom" | "hcenter" | "vcenter";
 
@@ -15,7 +15,7 @@ export function selectedObjects(doc: FolioDoc, ids: string[]): VecObj[] {
 export function alignDeltas(objs: VecObj[], edge: AlignEdge, frame?: Bounds): Map<string, { x: number; y: number }> {
   const map = new Map<string, { x: number; y: number }>();
   if (!objs.length) return map;
-  const bounds = objs.map((o) => ({ o, b: objBounds(o) }));
+  const bounds = objs.map((o) => ({ o, b: objWorldBounds(o) }));
   const box = frame ?? (() => {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const { b } of bounds) {
@@ -43,7 +43,7 @@ export function alignDeltas(objs: VecObj[], edge: AlignEdge, frame?: Bounds): Ma
 export function distributeDeltas(objs: VecObj[], axis: "h" | "v"): Map<string, { x: number; y: number }> {
   const map = new Map<string, { x: number; y: number }>();
   if (objs.length < 3) return map;
-  const items = objs.map((o) => ({ o, b: objBounds(o) }));
+  const items = objs.map((o) => ({ o, b: objWorldBounds(o) }));
   items.sort((a, b) => (axis === "h" ? a.b.x - b.b.x : a.b.y - b.b.y));
   const first = items[0]!;
   const last = items[items.length - 1]!;

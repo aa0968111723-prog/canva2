@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, Link } from "@tanstack/react-router";
 import { Plus } from "lucide-react";
 import { toast } from "sonner";
 import { DocCard } from "@/components/cabinet/doc-card";
@@ -91,7 +91,12 @@ export function CabinetPage() {
         <div>
           <p className="text-micro font-medium uppercase tracking-[0.28em] text-subtle">Folio</p>
           <h1 className="mt-1 text-3xl font-medium tracking-tight">文件櫃</h1>
-          <p className="mt-1 text-sm text-muted">給 MCP 與內嵌網站 · 存在這台裝置 · 不必登入</p>
+          <p className="mt-1 text-sm text-muted">
+            給 MCP 與內嵌網站 · 存在這台裝置 · 不必登入 ·{" "}
+            <Link to="/sdk" className="text-fg underline-offset-2 hover:underline">
+              開發者 SDK
+            </Link>
+          </p>
         </div>
         {!loading && docs.length > 0 ? (
           <Button data-testid="new-document" onClick={() => setSheet(true)} className="h-11">

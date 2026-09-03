@@ -9,9 +9,11 @@ import {
   type VecObj,
 } from "@/lib/documents/types";
 import type { Unit } from "@/lib/units";
-import { objBounds, unionBounds } from "@/lib/editor/geometry";
+import { objWorldBounds, unionBounds } from "@/lib/editor/geometry";
 import { presetToPixels, type SizePreset } from "@/lib/documents/presets";
 import { makeArtboard } from "@/lib/documents/artboards";
+import { defaultSystemTokens } from "@/lib/design/tokens";
+import { defaultSystemStyles } from "@/lib/design/styles";
 
 export function solid(color: string, opacity = 1): Fill {
   return { kind: "solid", color, opacity };
@@ -125,7 +127,7 @@ export function makeGroup(
   children: VecObj[],
   extra: Partial<Extract<VecObj, { type: "group" }>> = {},
 ): Extract<VecObj, { type: "group" }> {
-  const b = children.length ? unionBounds(children.map(objBounds)) : { x: 0, y: 0, width: 0, height: 0 };
+  const b = children.length ? unionBounds(children.map(objWorldBounds)) : { x: 0, y: 0, width: 0, height: 0 };
   return {
     id: extra.id ?? uid(),
     name: extra.name ?? "群組",
@@ -176,6 +178,8 @@ export function createDoc(opts: {
         }))
       : layers,
     artboards: withBoard ? [board] : undefined,
+    tokens: defaultSystemTokens(),
+    styles: defaultSystemStyles(),
     createdAt: now,
     updatedAt: now,
     openedAt: now,
@@ -222,6 +226,20 @@ export function cloneDoc(doc: FolioDoc, name?: string): FolioDoc {
       ? Object.fromEntries(Object.entries(l.pixelsByBoard).map(([k, v]) => [idMap.get(k) ?? k, v]))
       : l.pixelsByBoard,
   }));
+  if (copy.sources?.length) {
+    const sourceMap = new Map<string, string>();
+    copy.sources = copy.sources.map((s) => {
+      const nid = uid();
+      sourceMap.set(s.id, nid);
+      return { ...s, id: nid };
+    });
+    if (copy.artboards) {
+      copy.artboards = copy.artboards.map((a) => ({
+        ...a,
+        sourceId: a.sourceId ? (sourceMap.get(a.sourceId) ?? a.sourceId) : a.sourceId,
+      }));
+    }
+  }
   return copy;
 }
 

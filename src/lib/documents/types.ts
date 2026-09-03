@@ -23,7 +23,7 @@ export type ToolId =
   | "crop"
   | "slice";
 
-export type StudioId = "layers" | "color" | "stroke" | "transform" | "navigator" | "history";
+export type StudioId = "layers" | "color" | "stroke" | "transform" | "navigator" | "history" | "system" | "audit" | "mcp";
 
 export type Fill =
   | { kind: "none" }
@@ -43,6 +43,61 @@ export type Stroke = {
 
 export type PathPoint = { x: number; y: number; hIn?: { x: number; y: number }; hOut?: { x: number; y: number } };
 
+export type SiteMode = "live" | "snapshot" | "cooperative";
+export type SiteViewport = "desktop" | "tablet" | "phone" | "custom";
+export type FrameBlockReason = "ok" | "xfo" | "csp" | "timeout" | "offline" | "mixed" | "refused" | "http" | "unknown";
+export type CoopStatus = "unknown" | "waiting" | "connected" | "denied" | "offline";
+
+export type FrameStatus = {
+  state: FrameBlockReason;
+  reason: string;
+  httpStatus?: number;
+  xFrameOptions?: string;
+  csp?: string;
+  probedAt: number;
+};
+
+export type CoopNode = {
+  id: string;
+  name: string;
+  role?: string;
+  width?: number;
+  height?: number;
+  x?: number;
+  y?: number;
+};
+
+export type CoopToken = {
+  name: string;
+  value: string;
+  kind?: "color" | "font" | "spacing" | "radius" | "shadow" | "type";
+};
+
+export type ExternalSource = {
+  id: string;
+  kind: "website";
+  mode: SiteMode;
+  name: string;
+  origin: string;
+  url: string;
+  viewport: SiteViewport;
+  width: number;
+  height: number;
+  background: string;
+  zoom: number;
+  interactive: boolean;
+  notes: string;
+  snapshotImage?: string;
+  frameStatus?: FrameStatus;
+  coopStatus?: CoopStatus;
+  coopNodes?: CoopNode[];
+  coopTokens?: CoopToken[];
+  coopSelectedId?: string | null;
+  coopCapabilities?: string[];
+  createdAt: number;
+  updatedAt: number;
+};
+
 export type Artboard = {
   id: string;
   name: string;
@@ -52,13 +107,54 @@ export type Artboard = {
   height: number;
   background: string;
   sourceUrl?: string;
+  sourceId?: string;
 };
+
+export type TokenKind = "color" | "font" | "spacing" | "radius" | "shadow" | "type";
 
 export type DesignToken = {
   id: string;
   name: string;
-  kind: "color" | "font" | "spacing";
+  kind: TokenKind;
   value: string;
+};
+
+export type TextStyle = {
+  id: string;
+  name: string;
+  fontFamily: string;
+  fontSize: number;
+  fontWeight: number;
+  lineHeight: number;
+  letterSpacing: number;
+  align?: "left" | "center" | "right";
+  color?: string;
+  fillTokenId?: string;
+};
+
+export type ComponentVariant = {
+  id: string;
+  name: string;
+  objects: VecObj[];
+};
+
+export type ComponentDef = {
+  id: string;
+  name: string;
+  variants: ComponentVariant[];
+};
+
+export type DropShadow = {
+  dx: number;
+  dy: number;
+  blur: number;
+  color: string;
+  opacity: number;
+};
+
+export type Constraints = {
+  horizontal: "left" | "right" | "left-right" | "center" | "scale";
+  vertical: "top" | "bottom" | "top-bottom" | "center" | "scale";
 };
 
 type ObjBase = {
@@ -73,6 +169,15 @@ type ObjBase = {
   fill: Fill;
   stroke: Stroke;
   artboardId?: string | null;
+  fillTokenId?: string;
+  strokeTokenId?: string;
+  radiusTokenId?: string;
+  shadowTokenId?: string;
+  styleId?: string;
+  componentId?: string;
+  variantId?: string;
+  constraints?: Constraints;
+  shadow?: DropShadow | null;
 };
 
 export type RectObj = ObjBase & { type: "rect"; width: number; height: number; corner: number };
@@ -135,6 +240,9 @@ export type FolioDoc = {
   layers: Layer[];
   artboards?: Artboard[];
   tokens?: DesignToken[];
+  styles?: TextStyle[];
+  components?: ComponentDef[];
+  sources?: ExternalSource[];
   createdAt: number;
   updatedAt: number;
   openedAt: number;

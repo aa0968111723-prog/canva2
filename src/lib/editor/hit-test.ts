@@ -6,17 +6,32 @@ import {
   objCenter,
   pointInPolygon,
   rotatePt,
+  selectionHandles,
+  boundsHandles,
+  applyBoundsResize,
   vertsFor,
   type Bounds,
+  type HandleName,
   type Pt,
 } from "@/lib/editor/geometry";
 
-export type Handle = "body" | "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se" | "rotate" | "node";
+export type Handle = HandleName | "body" | "node";
 
 function localPoint(obj: VecObj, world: Pt): Pt {
   const c = objCenter(obj);
   if (!obj.rotation) return world;
-  return rotatePt(world, c, -obj.rotation);
+  return rotatePt(world, c, (-obj.rotation * Math.PI) / 180);
+}
+
+export function handleHitRadius(obj: VecObj, zoom: number) {
+  const b = objBounds(obj);
+  const shortest = Math.min(Math.abs(b.width) || 1, Math.abs(b.height) || 1);
+  return Math.min(8 / zoom, Math.max(3 / zoom, shortest * 0.16));
+}
+
+export function boundsHandleHitRadius(b: Bounds, zoom: number) {
+  const shortest = Math.min(Math.abs(b.width) || 1, Math.abs(b.height) || 1);
+  return Math.min(8 / zoom, Math.max(3 / zoom, shortest * 0.16));
 }
 
 function inflate(b: Bounds, p: number): Bounds {
@@ -27,10 +42,17 @@ function inBounds(p: Pt, b: Bounds) {
   return p.x >= b.x && p.y >= b.y && p.x <= b.x + b.width && p.y <= b.y + b.height;
 }
 
-export function hitObject(obj: VecObj, world: Pt, zoom: number): boolean {
-  if (!obj.visible || obj.locked) return false;
+export function hitObject(obj: VecObj, world: Pt, zoom: number, opts?: { includeLocked?: boolean }): boolean {
+  if (!obj.visible) return false;
+  if (obj.locked && !opts?.includeLocked) return false;
   const p = localPoint(obj, world);
   const thresh = 8 / zoom;
+  if (obj.type === "group") {
+    for (const child of obj.children) {
+      if (hitObject(child, p, zoom, opts)) return true;
+    }
+    return inBounds(p, inflate(objBounds(obj), thresh * 0.2));
+  }
   if (obj.type === "line") {
     return nearSegment(p, { x: obj.x, y: obj.y }, { x: obj.x2, y: obj.y2 }, thresh);
   }
@@ -63,32 +85,30 @@ export function hitTestDoc(doc: FolioDoc, world: Pt, zoom: number): { layerId: s
     if (!layer.visible || layer.locked || layer.kind !== "vector") continue;
     for (let oi = layer.objects.length - 1; oi >= 0; oi--) {
       const obj = layer.objects[oi]!;
-      if (hitObject(obj, world, zoom)) return { layerId: layer.id, obj };
+      if (hitObject(obj, world, zoom, { includeLocked: true })) return { layerId: layer.id, obj };
     }
   }
   return null;
 }
 
-export function hitHandle(obj: VecObj, world: Pt, zoom: number): Handle | null {
-  const b = objBounds(obj);
-  const t = 10 / zoom;
-  const c = objCenter(obj);
-  const handles: [Handle, Pt][] = [
-    ["nw", { x: b.x, y: b.y }],
-    ["ne", { x: b.x + b.width, y: b.y }],
-    ["sw", { x: b.x, y: b.y + b.height }],
-    ["se", { x: b.x + b.width, y: b.y + b.height }],
-    ["n", { x: c.x, y: b.y }],
-    ["s", { x: c.x, y: b.y + b.height }],
-    ["w", { x: b.x, y: c.y }],
-    ["e", { x: b.x + b.width, y: c.y }],
-    ["rotate", { x: c.x, y: b.y - 18 / zoom }],
-  ];
-  for (const [name, pt] of handles) {
-    if (dist(world, pt) <= t) return name;
+function closestHandle(handles: { name: HandleName; pt: Pt }[], world: Pt, radius: number): HandleName | null {
+  let best: { name: HandleName; d: number } | null = null;
+  for (const h of handles) {
+    const d = dist(world, h.pt);
+    if (d <= radius && (!best || d < best.d)) best = { name: h.name, d };
   }
-  if (hitObject(obj, world, zoom)) return "body";
+  return best?.name ?? null;
+}
+
+export function hitHandle(obj: VecObj, world: Pt, zoom: number): Handle | null {
+  const named = closestHandle(selectionHandles(obj, zoom), world, handleHitRadius(obj, zoom));
+  if (named) return named;
+  if (hitObject(obj, world, zoom, { includeLocked: true })) return "body";
   return null;
+}
+
+export function hitBoundsHandle(b: Bounds, world: Pt, zoom: number): HandleName | null {
+  return closestHandle(boundsHandles(b, zoom), world, boundsHandleHitRadius(b, zoom));
 }
 
 export function hitPathNode(obj: PathObj, world: Pt, zoom: number): number {
@@ -119,32 +139,7 @@ export function hitArtboardHandle(frame: Artboard, world: Pt, zoom: number): Han
 }
 
 export function applyHandleResize(b: Bounds, handle: Handle, local: Pt, keepRatio: boolean, fromCenter = false): Bounds {
-  if (fromCenter) {
-    const cx = b.x + b.width / 2;
-    const cy = b.y + b.height / 2;
-    let hw = b.width / 2;
-    let hh = b.height / 2;
-    if (handle.includes("e") || handle.includes("w")) hw = Math.abs(local.x - cx);
-    if (handle.includes("n") || handle.includes("s")) hh = Math.abs(local.y - cy);
-    return { x: cx - hw, y: cy - hh, width: Math.max(1, hw * 2), height: Math.max(1, hh * 2) };
-  }
-  let { x, y, width, height } = b;
-  if (handle.includes("e")) width = local.x - x;
-  if (handle.includes("s")) height = local.y - y;
-  if (handle.includes("w")) {
-    width = x + width - local.x;
-    x = local.x;
-  }
-  if (handle.includes("n")) {
-    height = y + height - local.y;
-    y = local.y;
-  }
-  if (keepRatio) {
-    const r = b.height / (b.width || 1);
-    if (handle === "n" || handle === "s") width = height / (r || 1);
-    else height = width * r;
-  }
-  return { x, y, width: Math.max(8, width), height: Math.max(8, height) };
+  return applyBoundsResize(b, handle, local, keepRatio, fromCenter);
 }
 
 export function applyArtboardHandle(frame: Artboard, handle: Handle, world: Pt): Artboard {

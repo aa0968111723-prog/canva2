@@ -7,8 +7,12 @@ export const Route = createFileRoute("/embed/$id")({
   ssr: true,
   validateSearch: (s: Record<string, unknown>) => s as Record<string, string>,
   loader: async ({ params }) => {
-    const pub = await fetchPublication({ data: { id: params.id } });
-    return { pub };
+    try {
+      const pub = await fetchPublication({ data: { id: params.id } });
+      return { pub };
+    } catch {
+      return { pub: null };
+    }
   },
   component: EmbedPage,
 });

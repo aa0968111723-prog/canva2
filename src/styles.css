@@ -55,6 +55,7 @@
 
   --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
   --aspect-sheet: 4 / 5;
+  --kb-inset: 0px;
 }
 
 @layer base {
@@ -80,6 +81,11 @@
   [role="button"]:not(:disabled) {
     cursor: pointer;
   }
+
+  :focus-visible {
+    outline: 2px solid var(--color-ring);
+    outline-offset: 2px;
+  }
 }
 
 .safe-top {
@@ -101,6 +107,11 @@
 
 .touch-none {
   touch-action: none;
+}
+
+[data-canvas-host] {
+  touch-action: none;
+  overscroll-behavior: none;
 }
 
 .folio-slider {

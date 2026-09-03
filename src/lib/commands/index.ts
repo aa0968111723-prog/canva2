@@ -3,7 +3,7 @@ export { coerceVecObj } from "@/lib/commands/coerce";
 export { inspectDoc } from "@/lib/commands/inspect";
 export { parseCommand } from "@/lib/commands/parse";
 export { runCommand, parseAndApply, type CommandEffects } from "@/lib/commands/run";
-export { extractSite, publicHttpUrl, type SiteExtract } from "@/lib/commands/site";
+export { extractSite, publicHttpUrl, sanitizeSiteUrl, type SiteExtract } from "@/lib/commands/site";
 export {
   COMMAND_ALIASES,
   COMMAND_CATALOG,

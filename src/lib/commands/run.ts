@@ -3,11 +3,19 @@ import { parseCommand } from "@/lib/commands/parse";
 import { extractSite, type SiteExtract } from "@/lib/commands/site";
 import { COMMAND_LABEL, type ApplyContext, type CommandApplyResult, type FolioCommand } from "@/lib/commands/types";
 import { summarizeDoc } from "@/lib/commands/walk";
-import type { FolioDoc } from "@/lib/documents/types";
+import type { FolioDoc, FrameStatus } from "@/lib/documents/types";
+
+export type SiteProbe = SiteExtract & {
+  sanitizedUrl: string;
+  origin: string;
+  frame: FrameStatus;
+  stripped: string[];
+};
 
 export type CommandEffects = {
-  publish?: (name: string, doc: FolioDoc) => Promise<{ id: string; name: string }>;
+  publish?: (name: string, doc: FolioDoc) => Promise<{ id: string; name: string; writeToken?: string }>;
   fetchSite?: (url: string) => Promise<SiteExtract>;
+  probeSite?: (url: string) => Promise<SiteProbe>;
 };
 
 function failIo(op: string, message: string, before = ""): CommandApplyResult {
@@ -40,7 +48,7 @@ export async function runCommand(
         before,
         after: `已發布「${pub.name}」`,
         affectedIds: [],
-        result: { id: pub.id, name: pub.name },
+        result: { id: pub.id, name: pub.name, writeToken: pub.writeToken },
       };
     } catch (e) {
       return failIo("publish", e instanceof Error ? e.message : "發布失敗", before);
@@ -51,10 +59,36 @@ export async function runCommand(
     if (!hasMeta && command.html) {
       return applyCommand(doc, { ...command, ...extractSite(command.html, command.url) }, ctx);
     }
-    if (!hasMeta) {
-      if (!effects.fetchSite) return failIo("importSite", "沒有網站抓取實作，無法匯入", before);
+    const wantsProbe = (command.mode === "live" || command.mode === "cooperative") && !command.frameStatus && !!command.url;
+    if (wantsProbe && effects.probeSite) {
       try {
-        const meta = await effects.fetchSite(command.url);
+        const probe = await effects.probeSite(command.url);
+        return applyCommand(
+          doc,
+          {
+            ...command,
+            url: probe.sanitizedUrl || command.url,
+            title: command.title || probe.title,
+            description: command.description || probe.description,
+            themeColor: command.themeColor || probe.themeColor,
+            headings: command.headings ?? probe.headings,
+            colors: command.colors ?? probe.colors,
+            frameStatus: probe.frame,
+          },
+          ctx,
+        );
+      } catch (e) {
+        return failIo("importSite", e instanceof Error ? e.message : "無法探測網站", before);
+      }
+    }
+    if (!hasMeta && command.url && command.mode !== "snapshot") {
+      if (!effects.fetchSite && !effects.probeSite) return failIo("importSite", "沒有網站抓取實作，無法匯入", before);
+      try {
+        if (effects.probeSite) {
+          const probe = await effects.probeSite(command.url);
+          return applyCommand(doc, { ...command, ...probe, url: probe.sanitizedUrl, frameStatus: probe.frame }, ctx);
+        }
+        const meta = await effects.fetchSite!(command.url);
         return applyCommand(doc, { ...command, ...meta }, ctx);
       } catch (e) {
         return failIo("importSite", e instanceof Error ? e.message : "無法抓取網站", before);

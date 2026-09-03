@@ -194,6 +194,21 @@ export function getSql(): Promise<Sql> {
   return sqlPromise;
 }
 
+const PUBLISHES_COLUMNS = ["id", "name", "payload", "created_at", "write_token_hash", "checkpoints"] as const;
+
+/** Preview/deploy gate: publish table must include capability-token columns. */
+export async function publishesSchemaReady(): Promise<{ ok: true } | { ok: false; missing: string[] }> {
+  const sql = await getSql();
+  const cols = await sql.query<{ column_name: string }>(
+    "select column_name from information_schema.columns where table_name = $1",
+    ["publishes"],
+  );
+  const names = new Set(cols.map((c) => c.column_name));
+  const missing = PUBLISHES_COLUMNS.filter((c) => !names.has(c));
+  if (missing.length) return { ok: false, missing: [...missing] };
+  return { ok: true };
+}
+
 /**
  * The shared PGLite instance (preview only), with `migrations/*.sql` applied.
  * Lets Better Auth persist to the SAME embedded DB as app data in preview (via a

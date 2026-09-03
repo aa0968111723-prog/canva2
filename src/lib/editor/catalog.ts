@@ -29,6 +29,9 @@ export const STUDIO_LABEL: Record<StudioId, string> = {
   transform: "變形",
   navigator: "導覽",
   history: "歷史",
+  system: "系統",
+  audit: "檢查",
+  mcp: "代理",
 };
 
 export const VECTOR_GROUPS: ToolGroup[] = [

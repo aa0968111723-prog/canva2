@@ -234,7 +234,7 @@ describe("runCommand effects", () => {
       }),
     });
     assert.equal(result.ok, true);
-    assert.ok(result.doc?.artboards?.some((b) => b.sourceUrl === "https://example.com"));
+    assert.ok(result.doc?.artboards?.some((b) => (b.sourceUrl ?? "").replace(/\/$/, "") === "https://example.com"));
   });
   it("importSite fetch failure is honest", async () => {
     const result = await runCommand(docOf(), { op: "importSite", url: "https://example.com" }, {}, {

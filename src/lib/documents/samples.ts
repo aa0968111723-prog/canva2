@@ -11,6 +11,8 @@ import {
   stroke,
 } from "@/lib/documents/factory";
 import type { Artboard, FolioDoc, VecObj } from "@/lib/documents/types";
+import { makeExternalSource } from "@/lib/site/source";
+import { mockSiteSnapshotDataUrl } from "@/lib/site/snapshot";
 import { roundPx, unitToPx } from "@/lib/units";
 import { uid } from "@/lib/utils";
 
@@ -481,8 +483,91 @@ export function sampleEmbedSite(): FolioDoc {
   return doc("內嵌小站", 390, 520, PAPER, objects, [], [site]);
 }
 
+export function sampleSiteStudio(): FolioDoc {
+  const liveSrc = makeExternalSource({
+    mode: "live",
+    name: "青田 · Live",
+    url: "/mock-site",
+    viewport: "phone",
+    notes: "Live iframe。跨來源時讀不到 DOM；若網站拒絕嵌入會說明原因。",
+  });
+  const snapImg = mockSiteSnapshotDataUrl(390, 844);
+  const snapSrc = makeExternalSource({
+    mode: "snapshot",
+    name: "青田 · Snapshot",
+    url: "/mock-site",
+    viewport: "phone",
+    snapshotImage: snapImg,
+    notes: "測試截圖，不是跨來源擷取。可標註、框選、測量與配色。",
+  });
+  const coopSrc = makeExternalSource({
+    mode: "cooperative",
+    name: "青田 · Cooperative",
+    url: "/mock-site",
+    viewport: "phone",
+    interactive: true,
+    notes: "對方已安裝 Folio SDK，可交換節點與 token。",
+  });
+  const live = { ...makeArtboard("青田 · Live", 390, 844, { x: 0, y: 0 }, "#f4efe6"), sourceId: liveSrc.id, sourceUrl: "/mock-site" };
+  const snap = {
+    ...makeArtboard("青田 · Snapshot", 390, 844, { x: 390 + 80, y: 0 }, "#f4efe6"),
+    sourceId: snapSrc.id,
+    sourceUrl: "/mock-site",
+  };
+  const coop = {
+    ...makeArtboard("青田 · Cooperative", 390, 844, { x: (390 + 80) * 2, y: 0 }, "#f4efe6"),
+    sourceId: coopSrc.id,
+    sourceUrl: "/mock-site",
+  };
+  const objects: VecObj[] = onBoard(snap, [
+    makeRect({
+      name: "標註 · 頂欄",
+      x: snap.x + 12,
+      y: snap.y + 12,
+      width: 366,
+      height: 148,
+      corner: 4,
+      fill: noneFill(),
+      stroke: stroke("#c4a574", 2),
+    }),
+    makeText({
+      name: "備註",
+      x: snap.x + 20,
+      y: snap.y + 172,
+      width: 350,
+      text: "Snapshot 標註：頂欄 366×148",
+      fontSize: 13,
+      fontWeight: 500,
+      fill: solid("#1b3a2f"),
+    }),
+  ]);
+  const now = Date.now();
+  const pixel = makeLayer("pixel", "青田截圖");
+  pixel.pixelsByBoard = { [snap.id]: snapImg };
+  return {
+    id: uid(),
+    name: "青田市集工作區",
+    width: coop.x + coop.width,
+    height: 844,
+    dpi: 72,
+    unit: "px",
+    background: PAPER,
+    layers: [makeLayer("vector", "標註", objects), pixel],
+    artboards: [live, snap, coop],
+    sources: [liveSrc, snapSrc, coopSrc],
+    tokens: [
+      { id: "qing-brand", name: "青田 / brand", kind: "color", value: "#1b3a2f" },
+      { id: "qing-accent", name: "青田 / accent", kind: "color", value: "#c4a574" },
+    ],
+    createdAt: now,
+    updatedAt: now,
+    openedAt: now,
+  };
+}
+
 export const SAMPLE_TEMPLATES: { key: string; title: string; caption: string; build: () => FolioDoc }[] = [
   { key: "logo", title: "標誌", caption: "畫板 · 1024 與名片", build: sampleLogo },
   { key: "mcp", title: "MCP 卡片", caption: "Spark 可呼叫 · 參數綁定", build: sampleMcpCard },
-  { key: "embed", title: "內嵌小站", caption: "iframe 小站 · 390 寬", build: sampleEmbedSite },
+  { key: "embed", title: "內嵌小站", caption: "已發布設計輸出 · 390 寬", build: sampleEmbedSite },
+  { key: "site", title: "青田市集", caption: "Live · Snapshot · Cooperative", build: sampleSiteStudio },
 ];

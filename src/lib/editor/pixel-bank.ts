@@ -51,7 +51,7 @@ export function copyPixelCanvas(fromId: string, toId: string) {
 
 export async function hydrateFromUrl(id: string, url: string, w: number, h: number) {
   const img = new Image();
-  img.crossOrigin = "anonymous";
+  if (!url.startsWith("data:")) img.crossOrigin = "anonymous";
   await new Promise<void>((resolve, reject) => {
     img.onload = () => resolve();
     img.onerror = () => reject(new Error("pixel hydrate"));
@@ -60,7 +60,7 @@ export async function hydrateFromUrl(id: string, url: string, w: number, h: numb
   const c = getPixelCanvas(id, w, h);
   const ctx = c.getContext("2d")!;
   ctx.clearRect(0, 0, c.width, c.height);
-  ctx.drawImage(img, 0, 0);
+  ctx.drawImage(img, 0, 0, c.width, c.height);
 }
 
 export function disposeMissing(keepLayerIds: Set<string>) {

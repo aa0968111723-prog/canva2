@@ -1,4 +1,4 @@
-import { History, Layers, Map, Palette, PenLine, Scaling } from "lucide-react";
+import { History, Layers, Map, Palette, PenLine, Plug, Scaling, SwatchBook, ScanSearch } from "lucide-react";
 import type { StudioId } from "@/lib/documents/types";
 import { STUDIO_LABEL } from "@/lib/editor/catalog";
 import { useEditor } from "@/lib/editor/store";
@@ -9,6 +9,9 @@ const ITEMS: { id: StudioId; icon: typeof Layers }[] = [
   { id: "color", icon: Palette },
   { id: "stroke", icon: PenLine },
   { id: "transform", icon: Scaling },
+  { id: "system", icon: SwatchBook },
+  { id: "audit", icon: ScanSearch },
+  { id: "mcp", icon: Plug },
   { id: "navigator", icon: Map },
   { id: "history", icon: History },
 ];

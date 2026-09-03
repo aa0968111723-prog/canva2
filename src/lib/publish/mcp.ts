@@ -1,246 +1,295 @@
-import { commandToMcpText, mcpCommandPayload } from "@/lib/commands/apply";
-import { inspectDoc } from "@/lib/commands/inspect";
-import { parseCommand } from "@/lib/commands/parse";
-import { runCommand } from "@/lib/commands/run";
-import { COMMAND_CATALOG } from "@/lib/commands/types";
-import { exportFrame } from "@/lib/documents/artboards";
-import { applyBindings, artboardToSvg, collectBindings } from "@/lib/editor/svg";
-import { insertPublication, savePublicationDoc, type Publication } from "@/lib/publish/actions";
-import { loadWebsiteMeta } from "@/lib/publish/website";
+import type { FolioDoc } from "@/lib/documents/types";
+import { insertPublication, savePublicationCheckpoints, savePublicationDoc, type Publication } from "@/lib/publish/actions";
+import { dispatchMcpMethod, type McpDispatchCtx } from "@/lib/publish/mcp-catalog";
+import {
+  JSONRPC_INVALID,
+  JSONRPC_PARSE,
+  MCP_MAX_BODY,
+  MCP_NOT_FOUND,
+  MCP_PROTOCOL_VERSION,
+  MCP_RATE_LIMIT,
+  MCP_SERVER_VERSION,
+  MCP_TIMEOUT,
+  RpcSchema,
+  checkRateLimit,
+  clientKey,
+  corsHeaders,
+  createSession,
+  deleteSession,
+  extractBearer,
+  inspectOrigin,
+  isJsonRpcRequest,
+  isNotification,
+  jsonRpcError,
+  jsonRpcOk,
+  negotiateProtocolVersion,
+  protocolVersionHeader,
+  protocolVersionSupported,
+  sanitizePublicError,
+  withTimeout,
+  type Rpc,
+} from "@/lib/publish/mcp-protocol";
+import type { CommandEffects } from "@/lib/commands/run";
 
-type Rpc = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
+function mcpHeaders(allowOrigin: string | null, extra: Record<string, string> = {}, protocolVersion = MCP_PROTOCOL_VERSION) {
+  return {
+    "MCP-Protocol-Version": protocolVersion,
+    ...corsHeaders(allowOrigin),
+    ...extra,
+  };
+}
 
-const CORS: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Accept, MCP-Protocol-Version, MCP-Session-Id, Last-Event-ID, Authorization",
-  "Access-Control-Expose-Headers": "MCP-Session-Id, MCP-Protocol-Version",
-};
-
-function json(body: unknown, status = 200, extra: Record<string, string> = {}) {
+function json(
+  body: unknown,
+  status: number,
+  allowOrigin: string | null,
+  extra: Record<string, string> = {},
+  protocolVersion = MCP_PROTOCOL_VERSION,
+) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "Content-Type": "application/json", "MCP-Protocol-Version": "2025-03-26", ...CORS, ...extra },
+    headers: { "Content-Type": "application/json", ...mcpHeaders(allowOrigin, extra, protocolVersion) },
   });
 }
 
-function sse(body: unknown) {
-  return new Response(`event: message\ndata: ${JSON.stringify(body)}\n\n`, {
+function sse(body: unknown, allowOrigin: string | null, extra: Record<string, string> = {}, protocolVersion = MCP_PROTOCOL_VERSION) {
+  const payload = `event: message\ndata: ${JSON.stringify(body)}\n\n`;
+  return new Response(payload, {
     headers: {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
-      "MCP-Protocol-Version": "2025-03-26",
-      ...CORS,
+      ...mcpHeaders(allowOrigin, extra, protocolVersion),
     },
   });
 }
 
-function toolSlug(name: string, i: number) {
-  const ascii = name.replace(/[^\w]+/g, "_").replace(/^_|_$/g, "");
-  if (ascii && /^[A-Za-z]/.test(ascii)) return `render_${ascii}`.slice(0, 40);
-  return `render_board_${i + 1}`;
-}
-
-function commandTools() {
-  const catalog = COMMAND_CATALOG.map((c) => `${c.op}: ${c.description} 欄位 ${c.fields}`).join("\n");
-  return [
-    {
-      name: "list_commands",
-      description: "列出可對此稿執行的編輯指令（與畫布、快捷鍵同一套）。",
-      inputSchema: { type: "object", properties: {} },
-    },
-    {
-      name: "inspect_document",
-      description: "檢視畫板、圖層、物件與文字參數。修改前請先呼叫。",
-      inputSchema: { type: "object", properties: {} },
-    },
-    {
-      name: "apply_command",
-      description: `對發布稿套用一條編輯指令並寫回。成功才回 ok。指令：\n${catalog}`,
-      inputSchema: {
-        type: "object",
-        properties: {
-          op: { type: "string", description: "指令名稱，例如 updateText、moveObjects" },
-          command: { type: "object", description: "完整指令物件 {op,...}，可與頂層欄位擇一" },
-        },
-      },
-    },
-    {
-      name: "import_website",
-      description: "抓取公開網址的標題與配色，在新畫板做成視覺稿並寫回。失敗會回真實錯誤。",
-      inputSchema: {
-        type: "object",
-        properties: { url: { type: "string", description: "https 公開網址" } },
-        required: ["url"],
-      },
-    },
-  ];
-}
-
-function toolsOf(pub: Publication, origin: string) {
-  const boards = pub.doc.artboards?.length
-    ? pub.doc.artboards
-    : [{ id: "__page__", name: pub.doc.name, x: 0, y: 0, width: pub.doc.width, height: pub.doc.height, background: pub.doc.background }];
-  const binds = collectBindings(pub.doc);
-  const props: Record<string, { type: string; description: string }> = {};
-  for (const b of binds) {
-    props[b.key] = { type: "string", description: `預設「${b.sample}」` };
-  }
-  const list = {
-    name: "list_boards",
-    description: `列出「${pub.name}」可渲染的畫板與文字參數。`,
-    inputSchema: { type: "object", properties: {} },
+async function defaultEffects(): Promise<CommandEffects> {
+  const { loadWebsiteMeta, loadWebsiteProbe } = await import("@/lib/publish/website");
+  return {
+    fetchSite: (url) => loadWebsiteMeta(url),
+    probeSite: (url) => loadWebsiteProbe(url),
+    publish: (name, doc) => insertPublication(name, doc).then((r) => ({ id: r.id, name: r.name, writeToken: r.writeToken })),
   };
-  const renderTools = boards.map((ab, i) => ({
-    name: toolSlug(ab.name, i),
-    description: `依參數重繪畫板「${ab.name}」（${Math.round(ab.width)}×${Math.round(ab.height)}）。回傳 SVG 與內嵌網址。`,
-    inputSchema: { type: "object", properties: props },
-  }));
-  return { boards, binds, tools: [list, ...renderTools, ...commandTools()], origin };
 }
 
-function ok(id: Rpc["id"], result: unknown) {
-  return { jsonrpc: "2.0", id: id ?? null, result };
+function ctxOf(
+  pub: Publication,
+  req: Request,
+  opts?: { effects?: CommandEffects; persistDoc?: McpDispatchCtx["persistDoc"]; persistCheckpoints?: McpDispatchCtx["persistCheckpoints"] },
+): McpDispatchCtx {
+  const origin = new URL(req.url).origin;
+  return {
+    pub,
+    origin,
+    token: extractBearer(req),
+    session: null,
+    rateKey: clientKey(req),
+    effects: opts?.effects ?? {},
+    persistDoc:
+      opts?.persistDoc ??
+      (async (doc: FolioDoc) => savePublicationDoc(pub.id, doc, pub.name)),
+    persistCheckpoints:
+      opts?.persistCheckpoints ??
+      (async (cps) => savePublicationCheckpoints(pub.id, cps)),
+  };
 }
 
-function fail(id: Rpc["id"], message: string, code = -32000) {
-  return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
+function initializeResult(pub: Publication, origin: string, protocolVersion: string) {
+  return {
+    protocolVersion,
+    capabilities: {
+      tools: { listChanged: false },
+      resources: { subscribe: false, listChanged: false },
+    },
+    serverInfo: { name: "folio-design-mcp", version: MCP_SERVER_VERSION },
+    instructions: `這是 Folio 已發布稿「${pub.name}」的設計 MCP。公開預設唯讀。先 initialize，再 tools/list 或 resources/list。寫入（建立/更新/刪除物件、token、匯入網站、套用變更、發布修訂）必須帶發布時顯示的 capability token，且破壞性操作要 confirm:true。未發布文件不會出現在此 URL。內嵌頁 ${origin}/embed/${pub.id}`,
+  };
 }
 
-function textResult(id: Rpc["id"], text: string, extra?: unknown) {
-  const content: { type: string; text: string }[] = [{ type: "text", text }];
-  if (extra != null) content.push({ type: "text", text: JSON.stringify(extra) });
-  return ok(id, { content });
-}
+async function dispatchOne(pub: Publication, req: Request, msg: Rpc, ctx: McpDispatchCtx): Promise<unknown> {
+  if (msg.jsonrpc && msg.jsonrpc !== "2.0") {
+    return jsonRpcError(msg.id, JSONRPC_INVALID, "jsonrpc 必須是 2.0");
+  }
+  const parsed = RpcSchema.safeParse(msg);
+  if (!parsed.success) return jsonRpcError(msg.id, JSONRPC_INVALID, "無效的 JSON-RPC 請求");
 
-async function persistDoc(pub: Publication, doc: Publication["doc"]) {
-  const saved = await savePublicationDoc(pub.id, doc, pub.name);
-  if (!saved.ok) return saved;
-  pub.doc = doc;
-  return saved;
-}
-
-async function callTool(pub: Publication, origin: string, name: string, args: Record<string, unknown>, rpcId: Rpc["id"]) {
-  const meta = toolsOf(pub, origin);
-  const vars: Record<string, string> = {};
-  for (const b of meta.binds) {
-    const v = args[b.key];
-    if (typeof v === "string") vars[b.key] = v;
-  }
-  if (name === "list_boards") {
-    const lines = meta.boards.map((ab, i) => `- ${ab.name} (${Math.round(ab.width)}×${Math.round(ab.height)}) tool=${toolSlug(ab.name, i)}`);
-    const params = meta.binds.map((b) => `${b.key}「${b.sample}」`).join("、") || "無";
-    return ok(rpcId, {
-      content: [
-        {
-          type: "text",
-          text: `畫板：\n${lines.join("\n")}\n參數：${params}\n內嵌：${origin}/embed/${pub.id}`,
-        },
-      ],
-    });
-  }
-  if (name === "list_commands") {
-    const lines = COMMAND_CATALOG.map((c) => `- ${c.op} ${c.description}（${c.fields}）`);
-    return textResult(rpcId, `可執行指令（與畫布同一套，成功才會寫回）：\n${lines.join("\n")}`);
-  }
-  if (name === "inspect_document") {
-    return textResult(rpcId, JSON.stringify(inspectDoc(pub.doc), null, 2));
-  }
-  if (name === "import_website") {
-    const url = typeof args.url === "string" ? args.url : "";
-    const parsed = parseCommand({ op: "importSite", url });
-    if (!parsed.ok) return fail(rpcId, parsed.error.message);
-    const applied = await runCommand(pub.doc, parsed.command, {}, { fetchSite: loadWebsiteMeta, publish: insertPublication });
-    if (!applied.ok) return fail(rpcId, applied.error?.message ?? "匯入失敗");
-    if (!applied.doc) return fail(rpcId, "匯入沒有產生文件");
-    const saved = await persistDoc(pub, applied.doc);
-    if (!saved.ok) return fail(rpcId, saved.message);
-    return textResult(rpcId, commandToMcpText(applied), { ...mcpCommandPayload(applied), inspect: inspectDoc(applied.doc) });
-  }
-  if (name === "apply_command") {
-    const raw = args.command ?? args;
-    const parsed = parseCommand(raw);
-    if (!parsed.ok) return fail(rpcId, parsed.error.message);
-    const applied = await runCommand(pub.doc, parsed.command, {}, { fetchSite: loadWebsiteMeta, publish: insertPublication });
-    if (!applied.ok) return fail(rpcId, applied.error?.message ?? "指令失敗");
-    if (applied.doc) {
-      const saved = await persistDoc(pub, applied.doc);
-      if (!saved.ok) return fail(rpcId, saved.message);
-    }
-    const inspect = applied.doc ? inspectDoc(applied.doc) : inspectDoc(pub.doc);
-    return textResult(rpcId, commandToMcpText(applied), { ...mcpCommandPayload(applied), inspect });
-  }
-  const renderIdx = meta.tools.filter((t) => t.name.startsWith("render_")).findIndex((t) => t.name === name);
-  const board = renderIdx >= 0 ? meta.boards[renderIdx] : undefined;
-  if (!board) return fail(rpcId, `沒有工具 ${name}`);
-  const live = applyBindings(pub.doc, vars);
-  const svg = artboardToSvg(live, board.id === "__page__" ? null : board.id);
-  const q = new URLSearchParams(vars).toString();
-  const embed = `${origin}/embed/${pub.id}${q ? `?${q}` : ""}`;
-  const frame = exportFrame(live, board.id === "__page__" ? null : board.id);
-  return ok(rpcId, {
-    content: [
-      { type: "text", text: `已重繪「${board.name}」${Math.round(frame.width)}×${Math.round(frame.height)}。\n內嵌：${embed}` },
-      { type: "text", text: svg },
-    ],
-  });
-}
-
-async function dispatch(pub: Publication, origin: string, msg: Rpc): Promise<unknown> {
   const method = msg.method ?? "";
   if (method === "initialize") {
-    return ok(msg.id, {
-      protocolVersion: "2025-03-26",
-      capabilities: { tools: { listChanged: false }, resources: {} },
-      serverInfo: { name: `folio-${pub.name}`, version: "1.1.0" },
-      instructions: `這是 Folio 發布的圖形 MCP。先 list_boards 或 inspect_document，用 render_* 重繪，或 apply_command 修改稿件（與編輯器同一套指令，失敗會回真實錯誤）。內嵌頁 ${origin}/embed/${pub.id}`,
-    });
+    const params = parsed.data.params && typeof parsed.data.params === "object" ? (parsed.data.params as Record<string, unknown>) : {};
+    const protocolVersion = negotiateProtocolVersion(params.protocolVersion);
+    const session = createSession(protocolVersion);
+    ctx.session = session;
+    const result = jsonRpcOk(msg.id, initializeResult(pub, ctx.origin, protocolVersion));
+    return { reply: result, sessionId: session.id, protocolVersion };
   }
   if (method === "notifications/initialized" || method === "notifications/cancelled") return null;
-  if (method === "ping") return ok(msg.id, {});
-  if (method === "tools/list") return ok(msg.id, { tools: toolsOf(pub, origin).tools });
-  if (method === "tools/call") {
-    const name = String((msg.params as { name?: string })?.name ?? "");
-    const args = ((msg.params as { arguments?: Record<string, unknown> })?.arguments ?? {}) as Record<string, unknown>;
-    return callTool(pub, origin, name, args, msg.id);
+  if (method === "notifications/roots/list_changed") return null;
+
+  const sessionHeader = req.headers.get("mcp-session-id") || req.headers.get("Mcp-Session-Id");
+  if (sessionHeader) {
+    const { getSession } = await import("@/lib/publish/mcp-protocol");
+    const session = getSession(sessionHeader);
+    if (!session) return { http: 404 as const, body: jsonRpcError(msg.id, MCP_NOT_FOUND, "session 不存在，請重新 initialize") };
+    ctx.session = session;
   }
-  if (method === "resources/list") return ok(msg.id, { resources: [] });
-  if (method === "prompts/list") return ok(msg.id, { prompts: [] });
-  return fail(msg.id, `未知方法 ${method}`, -32601);
+
+  return dispatchMcpMethod(msg, ctx);
 }
 
-export function mcpCorsPreflight() {
-  return new Response(null, { status: 204, headers: CORS });
+export function mcpCorsPreflight(req?: Request) {
+  const origin = inspectOrigin(req?.headers.get("origin") ?? null);
+  if (!origin.ok) {
+    return json(jsonRpcError(null, JSONRPC_INVALID, origin.message), 403, null);
+  }
+  return new Response(null, { status: 204, headers: mcpHeaders(origin.origin) });
 }
 
-export async function handleMcpRequestAsync(req: Request, pub: Publication): Promise<Response> {
-  const origin = new URL(req.url).origin;
-  const accept = req.headers.get("accept") ?? "";
-  const wantsSse = accept.includes("text/event-stream");
+export function mcpNotFound(req: Request) {
+  const origin = inspectOrigin(req.headers.get("origin"));
+  if (!origin.ok) {
+    return json(jsonRpcError(null, JSONRPC_INVALID, origin.message), 403, null);
+  }
+  const allow = origin.origin;
+  return json(
+    jsonRpcError(null, MCP_NOT_FOUND, "找不到這份發布稿。未發布文件不會出現在公開 MCP URL。"),
+    404,
+    allow,
+  );
+}
+
+export type HandleMcpOptions = {
+  effects?: CommandEffects;
+  persistDoc?: McpDispatchCtx["persistDoc"];
+  persistCheckpoints?: McpDispatchCtx["persistCheckpoints"];
+};
+
+export async function handleMcpRequestAsync(req: Request, pub: Publication, options: HandleMcpOptions = {}): Promise<Response> {
+  const originCheck = inspectOrigin(req.headers.get("origin"));
+  if (!originCheck.ok) {
+    return json(jsonRpcError(null, JSONRPC_INVALID, originCheck.message), 403, null);
+  }
+  const allowOrigin = originCheck.origin;
+  const proto = protocolVersionHeader(req);
+  if (!protocolVersionSupported(proto)) {
+    return json(jsonRpcError(null, JSONRPC_INVALID, "不支援的 MCP-Protocol-Version"), 400, allowOrigin);
+  }
+  let protocolVersion = proto || MCP_PROTOCOL_VERSION;
+
+  if (req.method === "OPTIONS") return mcpCorsPreflight(req);
+
+  if (req.method === "DELETE") {
+    const sid = req.headers.get("mcp-session-id") || req.headers.get("Mcp-Session-Id");
+    if (sid) deleteSession(sid);
+    return new Response(null, { status: 204, headers: mcpHeaders(allowOrigin, {}, protocolVersion) });
+  }
 
   if (req.method === "GET") {
-    if (wantsSse) {
-      return new Response(": ok\n\n", {
-        headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", ...CORS },
+    const accept = req.headers.get("accept") ?? "";
+    if (accept.includes("text/event-stream")) {
+      return new Response(": connected\n\n", {
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+          ...mcpHeaders(allowOrigin, {}, protocolVersion),
+        },
       });
     }
-    const meta = toolsOf(pub, origin);
-    return json({ ok: true, name: pub.name, tools: meta.tools.map((t) => t.name), embed: `${origin}/embed/${pub.id}` });
+    return new Response(null, {
+      status: 405,
+      headers: { Allow: "POST, GET, DELETE, OPTIONS", ...mcpHeaders(allowOrigin, {}, protocolVersion) },
+    });
+  }
+
+  if (req.method !== "POST") {
+    return new Response(null, {
+      status: 405,
+      headers: { Allow: "POST, GET, DELETE, OPTIONS", ...mcpHeaders(allowOrigin, {}, protocolVersion) },
+    });
+  }
+
+  const limited = checkRateLimit(clientKey(req), false);
+  if (!limited.ok) {
+    return json(
+      jsonRpcError(null, MCP_RATE_LIMIT, "請求過於頻繁"),
+      429,
+      allowOrigin,
+      { "Retry-After": String(Math.ceil(limited.retryMs / 1000)) },
+      protocolVersion,
+    );
   }
 
   let body: unknown = null;
   try {
-    body = await req.json();
+    const raw = await req.arrayBuffer();
+    if (raw.byteLength > MCP_MAX_BODY) {
+      return json(jsonRpcError(null, JSONRPC_INVALID, "請求過大"), 413, allowOrigin, {}, protocolVersion);
+    }
+    body = JSON.parse(new TextDecoder().decode(raw));
   } catch {
-    return json({ jsonrpc: "2.0", error: { code: -32700, message: "無效 JSON" }, id: null }, 400);
+    return json(jsonRpcError(null, JSONRPC_PARSE, "無效 JSON"), 400, allowOrigin, {}, protocolVersion);
   }
+
   const messages: Rpc[] = Array.isArray(body) ? body : [body as Rpc];
-  const replies: unknown[] = [];
-  for (const m of messages) {
-    const r = await dispatch(pub, origin, m);
-    if (r != null) replies.push(r);
+  if (!messages.length) return json(jsonRpcError(null, JSONRPC_INVALID, "空的 JSON-RPC 批次"), 400, allowOrigin, {}, protocolVersion);
+
+  const onlyNotes = messages.every((m) => isNotification(m) || (!isJsonRpcRequest(m) && m.method == null && (m.result !== undefined || m.error !== undefined)));
+  const hasRequest = messages.some((m) => isJsonRpcRequest(m) || (typeof m.method === "string" && m.id !== undefined));
+  if (onlyNotes && !hasRequest) {
+    const noteMethods = messages.filter((m) => typeof m.method === "string");
+    if (noteMethods.length) return new Response(null, { status: 202, headers: mcpHeaders(allowOrigin, {}, protocolVersion) });
   }
-  const payload = Array.isArray(body) ? replies : replies[0] ?? { jsonrpc: "2.0", id: null, result: {} };
-  return wantsSse ? sse(payload) : json(payload);
+
+  const effects = options.effects ?? (await defaultEffects());
+  const ctx = ctxOf(pub, req, { ...options, effects });
+  const accept = req.headers.get("accept") ?? "";
+  const wantsSse = accept.includes("text/event-stream") && !accept.includes("application/json");
+
+  const replies: unknown[] = [];
+  let sessionId: string | undefined;
+  let httpStatus = 200;
+  try {
+    await withTimeout(
+      (async () => {
+        for (const m of messages) {
+          if (isNotification(m) && m.method !== "initialize") {
+            await dispatchOne(pub, req, m, ctx);
+            continue;
+          }
+          const r = await dispatchOne(pub, req, m, ctx);
+          if (r && typeof r === "object" && "http" in r && (r as { http: number }).http >= 400) {
+            replies.push((r as unknown as { body: unknown }).body);
+            httpStatus = (r as { http: number }).http;
+            continue;
+          }
+          if (r && typeof r === "object" && "reply" in r) {
+            const packed = r as { reply: unknown; sessionId?: string; protocolVersion?: string };
+            replies.push(packed.reply);
+            if (packed.sessionId) sessionId = packed.sessionId;
+            if (packed.protocolVersion) protocolVersion = packed.protocolVersion;
+            continue;
+          }
+          if (r != null) replies.push(r);
+        }
+      })(),
+      undefined,
+      messages.find((m) => m.id !== undefined)?.id,
+    );
+  } catch (e) {
+    if (e && typeof e === "object" && "rpc" in e) {
+      return json((e as { rpc: unknown }).rpc, 200, allowOrigin, {}, protocolVersion);
+    }
+    return json(jsonRpcError(null, MCP_TIMEOUT, sanitizePublicError(e instanceof Error ? e.message : "內部錯誤")), 200, allowOrigin, {}, protocolVersion);
+  }
+
+  const extra: Record<string, string> = {};
+  if (sessionId) extra["Mcp-Session-Id"] = sessionId;
+  const payload = Array.isArray(body) ? replies : (replies[0] ?? jsonRpcOk(null, {}));
+  if (!replies.length) return new Response(null, { status: 202, headers: mcpHeaders(allowOrigin, extra, protocolVersion) });
+  return wantsSse ? sse(payload, allowOrigin, extra, protocolVersion) : json(payload, httpStatus, allowOrigin, extra, protocolVersion);
+}
+
+export function mcpInitializeInstructions(pub: Publication, origin: string) {
+  return initializeResult(pub, origin, MCP_PROTOCOL_VERSION).instructions;
 }

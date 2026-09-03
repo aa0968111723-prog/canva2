@@ -10,13 +10,15 @@ export function PublishSheet({ open, onClose }: { open: boolean; onClose: () => 
   const doc = useEditor((s) => s.doc);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
-  const [done, setDone] = useState<{ id: string; origin: string } | null>(null);
+  const [done, setDone] = useState<{ id: string; origin: string; writeToken?: string } | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setDone(null);
     setCopied(null);
+    setError(null);
     setName(doc?.name ?? "");
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -47,20 +49,28 @@ export function PublishSheet({ open, onClose }: { open: boolean; onClose: () => 
 
   const run = async () => {
     setBusy(true);
+    setError(null);
     try {
       const res = await useEditor.getState().publishNow(name.trim() || doc.name);
       if (!res.ok) {
-        toast.error(res.error?.message ?? "發布失敗");
+        const message = res.error?.message ?? "發布失敗";
+        setError(message);
+        toast.error(message);
         return;
       }
       const id = typeof res.result?.id === "string" ? res.result.id : "";
       if (!id) {
-        toast.error("發布沒有回傳編號");
+        const message = "發布沒有回傳編號";
+        setError(message);
+        toast.error(message);
         return;
       }
-      setDone({ id, origin });
+      const writeToken = typeof res.result?.writeToken === "string" ? res.result.writeToken : undefined;
+      setDone({ id, origin, writeToken });
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "發布失敗");
+      const message = e instanceof Error ? e.message : "發布失敗";
+      setError(message);
+      toast.error(message);
     } finally {
       setBusy(false);
     }
@@ -108,16 +118,30 @@ export function PublishSheet({ open, onClose }: { open: boolean; onClose: () => 
                 <p className="mt-2 text-sm text-muted">選取文字後在工具列填「參數」，Spark 就能替換這段字。</p>
               )}
               <p className="mt-4 text-sm leading-relaxed text-muted">
-                發布後會得到 MCP 網址（貼到 Gemini Spark 自訂應用）以及可 iframe 的內嵌頁。內容公開，請勿放私人資料。
+                發布後 MCP 網址公開唯讀。寫入（改稿、刪除、匯入網站）需要一次性的 capability token，請妥善保存。內嵌頁不含 token。請勿放私人資料。
               </p>
+              {error ? (
+                <p className="mt-3 rounded-md bg-danger/10 px-3 py-2 text-sm text-danger" data-testid="publish-error" role="alert">
+                  {error}
+                </p>
+              ) : null}
             </>
           ) : (
             <div className="flex flex-col gap-4">
-              <CopyRow label="MCP · 給 Spark" value={mcpUrl} copied={copied === "mcp"} onCopy={() => void copy("mcp", mcpUrl)} testid="publish-mcp-url" />
+              <CopyRow label="MCP · 給 Spark（唯讀）" value={mcpUrl} copied={copied === "mcp"} onCopy={() => void copy("mcp", mcpUrl)} testid="publish-mcp-url" />
+              {done.writeToken ? (
+                <CopyRow
+                  label="寫入 token · 只顯示一次"
+                  value={done.writeToken}
+                  copied={copied === "token"}
+                  onCopy={() => void copy("token", done.writeToken!)}
+                  testid="publish-write-token"
+                />
+              ) : null}
               <CopyRow label="內嵌網頁" value={embedUrl} copied={copied === "embed"} onCopy={() => void copy("embed", embedUrl)} testid="publish-embed-url" />
               <CopyRow label="iframe" value={iframe} copied={copied === "iframe"} onCopy={() => void copy("iframe", iframe)} testid="publish-iframe" />
               <p className="text-sm leading-relaxed text-muted">
-                Spark：設定 → 已連結的應用程式 → 自訂應用程式 → 貼上 MCP 網址。
+                Spark：貼上 MCP 網址即可讀取。若要改稿，在 Authorization Bearer 帶入寫入 token。token 不會出現在內嵌頁或資料庫明文。
               </p>
             </div>
           )}

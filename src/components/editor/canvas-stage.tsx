@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as PE, type WheelEvent as WE } from "react";
+import { toast } from "sonner";
 import { useWorkspaceLayout, isPhoneWidth } from "@/components/editor/use-layout";
+import { ObjectMenu } from "@/components/editor/object-menu";
+import { SiteOverlay } from "@/components/editor/site-overlay";
 import { hasArtboards, labelHit, rehomeObject } from "@/lib/documents/artboards";
 import {
   makeEllipse,
@@ -12,33 +15,39 @@ import {
   stroke as mkStroke,
 } from "@/lib/documents/factory";
 import type { Artboard, Fill, FolioDoc, VecObj } from "@/lib/documents/types";
-import { drawWorkspace, type Draft } from "@/lib/editor/draw";
+import { drawWorkspace, shapeDraft, type Draft } from "@/lib/editor/draw";
 import {
   applyArtboardHandle,
-  applyHandleResize,
   hitArtboardHandle,
+  hitBoundsHandle,
   hitHandle,
   hitPathNode,
   hitTestDoc,
   type Handle,
 } from "@/lib/editor/hit-test";
 import {
-  clamp,
   dist,
   objBounds,
   objCenter,
-  rectFromCenter,
-  rectFromCorners,
+  objWorldBounds,
   resizeObj,
+  rotateObjAround,
+  rotatePt,
+  scaleManyFromHandle,
+  snapAngleDeg,
   translateObj,
   unionBounds,
+  type Bounds,
   type Pt,
 } from "@/lib/editor/geometry";
 import { liveMods, useEditor } from "@/lib/editor/store";
-import { constrain45, snapBounds, snapPoint } from "@/lib/editor/snap";
+import { constrain45, snapBounds, snapPoint, type SnapGuide } from "@/lib/editor/snap";
 import { sculptPath, smoothPoints, stabilizePoint } from "@/lib/editor/path-edit";
 import { floodFill, paintStroke } from "@/lib/editor/pixel-bank";
 import { pixelPaintTarget } from "@/lib/editor/pixel-target";
+import { clientToWorld, pinchView, shouldCancelDrawForPinch, zoomAt, type PinchStart } from "@/lib/editor/coords";
+import { subscribeCanvasPaint, requestCanvasPaint } from "@/lib/editor/paint-bus";
+import { marqueeTooSmall, objectsInPolygon, objectsInRect } from "@/lib/editor/select";
 
 type Pointer = { id: number; x: number; y: number };
 
@@ -49,15 +58,16 @@ type Gesture =
   | { kind: "move"; ids: string[]; origin: Pt; originals: VecObj[]; copied: boolean }
   | { kind: "artboard"; id: string; last: Pt; moved: boolean }
   | { kind: "ab-resize"; id: string; handle: Handle; start: Artboard }
-  | { kind: "resize"; id: string; handle: Handle; start: VecObj }
-  | { kind: "rotate"; id: string; start: VecObj; origin: Pt; startAng: number }
+  | { kind: "resize"; ids: string[]; handle: Handle; starts: VecObj[]; box: Bounds }
+  | { kind: "rotate"; ids: string[]; starts: VecObj[]; origin: Pt; startAng: number }
   | { kind: "shape"; start: Pt }
   | { kind: "pencil"; points: Pt[] }
   | { kind: "paint"; last: Pt; key: string; w: number; h: number }
   | { kind: "node"; id: string; index: number }
-  | { kind: "gradient"; id: string; start: Pt };
+  | { kind: "gradient"; id: string; start: Pt }
+  | { kind: "lasso"; points: Pt[] };
 
-let pinchLast: { d: number; m: Pt; zoom: number; panX: number; panY: number } | null = null;
+let pinchLast: PinchStart | null = null;
 
 function findObj(doc: FolioDoc, id: string): VecObj | null {
   for (const l of doc.layers) {
@@ -67,28 +77,17 @@ function findObj(doc: FolioDoc, id: string): VecObj | null {
   return null;
 }
 
+function mapDoc(doc: FolioDoc, map: (o: VecObj) => VecObj): FolioDoc {
+  return {
+    ...doc,
+    layers: doc.layers.map((l) => (l.kind === "vector" ? { ...l, objects: l.objects.map(map) } : l)),
+  };
+}
+
 function fillColor(fill: Fill) {
   if (fill.kind === "solid") return fill.color;
   if (fill.kind === "linear" || fill.kind === "radial") return fill.stops[0]?.color ?? "#161618";
   return "#161618";
-}
-
-function shapeDraft(
-  tool: string,
-  a: Pt,
-  b: Pt,
-  constrain: boolean,
-  center: boolean,
-  sides: number,
-  corner: number,
-): Draft {
-  const r = center ? rectFromCenter(a, b, constrain) : rectFromCorners(a, b, constrain, false);
-  if (tool === "ellipse") return { kind: "ellipse", ...r };
-  if (tool === "polygon") return { kind: "polygon", ...r, sides, star: false };
-  if (tool === "star") return { kind: "polygon", ...r, sides, star: true };
-  if (tool === "line") return { kind: "line", x: a.x, y: a.y, x2: b.x, y2: b.y };
-  if (tool === "slice" || tool === "marquee" || tool === "crop" || tool === "lasso") return { kind: "marquee", ...r };
-  return { kind: "rect", ...r, corner };
 }
 
 function commitDraft(doc: FolioDoc | null, d: Draft, st: ReturnType<typeof useEditor.getState>) {
@@ -142,29 +141,31 @@ export function CanvasStage() {
   const space = useRef(false);
   const size = useRef({ w: 0, h: 0, dpr: 1 });
   const lastLabelTap = useRef<{ id: string; t: number } | null>(null);
+  const lastObjTap = useRef<{ id: string; t: number } | null>(null);
+  const hold = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const holdOrigin = useRef<{ x: number; y: number } | null>(null);
+  const overlayMap = useRef<((o: VecObj) => VecObj) | null>(null);
+  const guidesRef = useRef<SnapGuide[]>([]);
   const { phone } = useWorkspaceLayout();
   const [rename, setRename] = useState<{ id: string; name: string } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; ids: string[] } | null>(null);
 
-  const doc = useEditor((s) => s.doc);
   const status = useEditor((s) => s.status);
-  const zoom = useEditor((s) => s.zoom);
-  const panX = useEditor((s) => s.panX);
-  const panY = useEditor((s) => s.panY);
-  const tool = useEditor((s) => s.tool);
-  const selectedIds = useEditor((s) => s.selectedIds);
-  const selectedArtboardId = useEditor((s) => s.selectedArtboardId);
+  const docId = useEditor((s) => s.doc?.id);
+  const doc = useEditor((s) => s.doc);
   const preview = useEditor((s) => s.preview);
-  const persona = useEditor((s) => s.persona);
-  const tick = useEditor((s) => s.tick);
   const editingTextId = useEditor((s) => s.editingTextId);
-  const snapGuides = useEditor((s) => s.snapGuides);
-  const showGrid = useEditor((s) => s.showGrid);
-  const showGuides = useEditor((s) => s.showGuides);
+  const overlayView = useEditor((s) => (s.editingTextId ? s.zoom + s.panX + s.panY : 0));
+  const zoom = useEditor.getState().zoom;
+  const panX = useEditor.getState().panX;
+  const panY = useEditor.getState().panY;
+  void overlayView;
 
   const paint = useCallback(() => {
     const canvas = canvasRef.current;
     const host = hostRef.current;
-    const live = useEditor.getState().doc;
+    const st = useEditor.getState();
+    const live = st.proposalPreview && st.proposalDoc ? st.proposalDoc : st.doc;
     if (!canvas || !host || !live) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
@@ -179,20 +180,25 @@ export function CanvasStage() {
     const cssW = size.current.w;
     const cssH = size.current.h;
     if (cssW < 8 || cssH < 8) return;
-    const st = useEditor.getState();
-    const nodeObj = st.tool === "node" && st.selectedIds[0] ? findObj(live, st.selectedIds[0]) : null;
+    const mapped = overlayMap.current ? mapDoc(live, overlayMap.current) : live;
+    const nodeObj = st.tool === "node" && st.selectedIds[0] ? findObj(mapped, st.selectedIds[0]) : null;
     const nodePoints = nodeObj?.type === "path" ? nodeObj.points.map((p) => ({ x: p.x, y: p.y })) : null;
-    drawWorkspace(ctx, live, { zoom: st.zoom, panX: st.panX, panY: st.panY, cssW, cssH, dpr }, {
-      selectedIds: st.selectedIds,
-      selectedArtboardId: st.selectedArtboardId,
-      draft: draft.current,
-      showSlices: st.persona === "export",
-      preview: st.preview,
-      nodePoints,
-      snapGuides: st.snapGuides,
-      showGrid: st.showGrid,
-      showGuides: st.showGuides,
-    });
+    drawWorkspace(
+      ctx,
+      mapped,
+      { zoom: st.zoom, panX: st.panX, panY: st.panY, cssW, cssH, dpr },
+      {
+        selectedIds: st.selectedIds,
+        selectedArtboardId: st.selectedArtboardId,
+        draft: draft.current,
+        showSlices: st.persona === "export",
+        preview: st.preview,
+        nodePoints,
+        snapGuides: guidesRef.current,
+        showGrid: st.showGrid,
+        showGuides: st.showGuides,
+      },
+    );
   }, []);
 
   useEffect(() => {
@@ -217,22 +223,51 @@ export function CanvasStage() {
     ro.observe(host);
     sync();
     return () => ro.disconnect();
-  }, [paint, doc?.id, status]);
+  }, [paint, docId, status]);
 
   useEffect(() => {
     fitted.current = false;
-  }, [doc?.id]);
+  }, [docId, phone]);
 
   useEffect(() => {
     const host = hostRef.current;
-    if (!host || !doc) return;
+    if (!host || !docId) return;
     const r = host.getBoundingClientRect();
     if (r.width > 8 && r.height > 8) useEditor.getState().fit(r.width, r.height, phone);
-  }, [phone, doc?.id]);
+  }, [phone, docId]);
 
   useEffect(() => {
-    paint();
-  }, [doc, zoom, panX, panY, tool, selectedIds, selectedArtboardId, preview, persona, tick, snapGuides, showGrid, showGuides, paint]);
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const wheel = (ev: WheelEvent) => {
+      ev.preventDefault();
+      onWheel(ev as unknown as WE);
+    };
+    canvas.addEventListener("wheel", wheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", wheel);
+  });
+
+  useEffect(() => {
+    let raf = 0;
+    let dirty = true;
+    const mark = () => {
+      dirty = true;
+    };
+    const unsubStore = useEditor.subscribe(mark);
+    const unsubPaint = subscribeCanvasPaint(mark);
+    const loop = () => {
+      raf = requestAnimationFrame(loop);
+      if (!dirty) return;
+      dirty = false;
+      paint();
+    };
+    raf = requestAnimationFrame(loop);
+    return () => {
+      cancelAnimationFrame(raf);
+      unsubStore();
+      unsubPaint();
+    };
+  }, [paint]);
 
   useEffect(() => {
     const setModKeys = (e: KeyboardEvent, down: boolean) => {
@@ -263,6 +298,37 @@ export function CanvasStage() {
         if (e.shiftKey) st.ungroupSelection();
         else st.groupSelection();
       }
+      if ((e.metaKey || e.ctrlKey) && key === "c") {
+        e.preventDefault();
+        st.copySelection();
+      }
+      if ((e.metaKey || e.ctrlKey) && key === "v") {
+        e.preventDefault();
+        st.pasteClipboard();
+      }
+      if ((e.metaKey || e.ctrlKey) && key === "x") {
+        e.preventDefault();
+        st.cutSelection();
+      }
+      if ((e.metaKey || e.ctrlKey) && key === "a") {
+        e.preventDefault();
+        st.selectAll();
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "]") {
+        e.preventDefault();
+        st.bringToFront();
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "[") {
+        e.preventDefault();
+        st.sendToBack();
+      }
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        st.nudgeSelection(dx, dy);
+      }
       if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
         st.deleteSelection();
@@ -284,11 +350,19 @@ export function CanvasStage() {
     };
   }, []);
 
+  const clearHold = () => {
+    if (hold.current) {
+      clearTimeout(hold.current);
+      hold.current = null;
+    }
+    holdOrigin.current = null;
+  };
+
   const worldOf = (clientX: number, clientY: number): Pt => {
     const host = hostRef.current!;
     const r = host.getBoundingClientRect();
     const st = useEditor.getState();
-    return { x: (clientX - r.left - st.panX) / st.zoom, y: (clientY - r.top - st.panY) / st.zoom };
+    return clientToWorld({ x: clientX, y: clientY }, r, st);
   };
 
   const localOf = (clientX: number, clientY: number): Pt => {
@@ -298,22 +372,19 @@ export function CanvasStage() {
   };
 
   const applyPinch = (a: Pointer, b: Pointer) => {
-    const d = Math.hypot(a.x - b.x, a.y - b.y);
-    const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-    const st = useEditor.getState();
-    if (!pinchLast) {
-      pinchLast = { d, m, zoom: st.zoom, panX: st.panX, panY: st.panY };
-      return;
-    }
-    const factor = d / (pinchLast.d || 1);
-    const next = clamp(pinchLast.zoom * factor, 0.04, 16);
     const host = hostRef.current!;
     const r = host.getBoundingClientRect();
-    const lx = m.x - r.left;
-    const ly = m.y - r.top;
-    const wx = (lx - pinchLast.panX) / pinchLast.zoom;
-    const wy = (ly - pinchLast.panY) / pinchLast.zoom;
-    st.setView({ zoom: next, panX: lx - wx * next, panY: ly - wy * next });
+    const st = useEditor.getState();
+    if (!pinchLast) {
+      pinchLast = {
+        dist: Math.hypot(a.x - b.x, a.y - b.y),
+        zoom: st.zoom,
+        panX: st.panX,
+        panY: st.panY,
+      };
+      return;
+    }
+    st.setView(pinchView(pinchLast, { x: a.x, y: a.y }, { x: b.x, y: b.y }, r));
     gesture.current = { kind: "pinch" };
   };
 
@@ -322,21 +393,26 @@ export function CanvasStage() {
     const st = useEditor.getState();
     const p = localOf(e.clientX, e.clientY);
     const factor = e.deltaY > 0 ? 0.92 : 1.08;
-    const next = clamp(st.zoom * factor, 0.04, 16);
-    const wx = (p.x - st.panX) / st.zoom;
-    const wy = (p.y - st.panY) / st.zoom;
-    st.setView({ zoom: next, panX: p.x - wx * next, panY: p.y - wy * next });
+    st.setView(zoomAt(p, st, st.zoom * factor));
   };
 
   const onPointerDown = (e: PE<HTMLCanvasElement>) => {
     if (e.button === 2) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    setMenu(null);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* untrusted or already captured */
+    }
     pointers.current.set(e.pointerId, { id: e.pointerId, x: e.clientX, y: e.clientY });
     if (pointers.current.size >= 2) {
-      gesture.current = { kind: "pinch" };
-      pinchLast = null;
+      overlayMap.current = null;
       draft.current = null;
-      paint();
+      clearHold();
+      pinchLast = null;
+      gesture.current = { kind: "pinch" };
+      if (shouldCancelDrawForPinch(pointers.current.size, true)) paint();
       return;
     }
     if (e.button === 1 || space.current) {
@@ -350,18 +426,58 @@ export function CanvasStage() {
     const raw = worldOf(e.clientX, e.clientY);
     const w = st.snapOn && !mods.nosnap ? snapPoint(live, raw, st.zoom, st.selectedIds, true) : raw;
 
-    if (st.tool === "move" && st.selectedIds[0]) {
-      const obj = findObj(live, st.selectedIds[0]);
-      if (obj) {
-        const h = hitHandle(obj, w, st.zoom);
+    if (st.tool === "move" && st.selectedIds.length) {
+      const selected = st.selectedIds.map((id) => findObj(live, id)).filter((o): o is VecObj => !!o && !o.locked);
+      if (selected.length === 1) {
+        const obj = selected[0]!;
+        const h = hitHandle(obj, raw, st.zoom);
         if (h === "rotate") {
           st.checkpoint("旋轉");
-          gesture.current = { kind: "rotate", id: obj.id, start: structuredClone(obj), origin: objCenter(obj), startAng: Math.atan2(raw.y - objCenter(obj).y, raw.x - objCenter(obj).x) };
+          const origin = objCenter(obj);
+          gesture.current = {
+            kind: "rotate",
+            ids: [obj.id],
+            starts: [structuredClone(obj)],
+            origin,
+            startAng: Math.atan2(raw.y - origin.y, raw.x - origin.x),
+          };
           return;
         }
-        if (h && h !== "body") {
+        if (h && h !== "body" && h !== "node") {
           st.checkpoint("縮放");
-          gesture.current = { kind: "resize", id: obj.id, handle: h, start: structuredClone(obj) };
+          gesture.current = {
+            kind: "resize",
+            ids: [obj.id],
+            handle: h,
+            starts: [structuredClone(obj)],
+            box: objBounds(obj),
+          };
+          return;
+        }
+      } else if (selected.length > 1) {
+        const box = unionBounds(selected.map(objWorldBounds));
+        const h = hitBoundsHandle(box, raw, st.zoom);
+        if (h === "rotate") {
+          st.checkpoint("旋轉");
+          const origin = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+          gesture.current = {
+            kind: "rotate",
+            ids: selected.map((o) => o.id),
+            starts: selected.map((o) => structuredClone(o)),
+            origin,
+            startAng: Math.atan2(raw.y - origin.y, raw.x - origin.x),
+          };
+          return;
+        }
+        if (h) {
+          st.checkpoint("縮放");
+          gesture.current = {
+            kind: "resize",
+            ids: selected.map((o) => o.id),
+            handle: h,
+            starts: selected.map((o) => structuredClone(o)),
+            box,
+          };
           return;
         }
       }
@@ -370,14 +486,14 @@ export function CanvasStage() {
     if (st.tool === "node") {
       const obj = st.selectedIds[0] ? findObj(live, st.selectedIds[0]) : null;
       if (obj?.type === "path") {
-        const idx = hitPathNode(obj, w, st.zoom);
+        const idx = hitPathNode(obj, raw, st.zoom);
         if (idx >= 0) {
           st.checkpoint("節點");
           gesture.current = { kind: "node", id: obj.id, index: idx };
           return;
         }
       }
-      const hit = hitTestDoc(live, w, st.zoom);
+      const hit = hitTestDoc(live, raw, st.zoom);
       if (hit) st.select([hit.obj.id]);
       else st.select([]);
       return;
@@ -386,7 +502,7 @@ export function CanvasStage() {
     if (st.tool === "move") {
       if (hasArtboards(live) && live.artboards) {
         for (const f of [...live.artboards].reverse()) {
-          if (labelHit(f, w, st.zoom)) {
+          if (labelHit(f, raw, st.zoom)) {
             const now = performance.now();
             const prev = lastLabelTap.current;
             if (prev && prev.id === f.id && now - prev.t < 420) {
@@ -405,7 +521,7 @@ export function CanvasStage() {
         if (!st.selectedIds.length && st.selectedArtboardId) {
           const f = live.artboards.find((a) => a.id === st.selectedArtboardId);
           if (f) {
-            const h = hitArtboardHandle(f, w, st.zoom);
+            const h = hitArtboardHandle(f, raw, st.zoom);
             if (h) {
               st.checkpoint("調整畫板");
               gesture.current = { kind: "ab-resize", id: f.id, handle: h, start: { ...f } };
@@ -414,7 +530,7 @@ export function CanvasStage() {
           }
         }
       }
-      const hit = hitTestDoc(live, w, st.zoom);
+      const hit = hitTestDoc(live, raw, st.zoom);
       if (hit) {
         const ids = e.shiftKey
           ? [...new Set([...st.selectedIds, hit.obj.id])]
@@ -422,16 +538,37 @@ export function CanvasStage() {
             ? st.selectedIds
             : [hit.obj.id];
         st.select(ids);
+        if (hit.obj.type === "text" && !e.shiftKey) {
+          const now = performance.now();
+          const prev = lastObjTap.current;
+          if (prev && prev.id === hit.obj.id && now - prev.t < 420) {
+            lastObjTap.current = null;
+            st.setEditingText(hit.obj.id);
+            gesture.current = { kind: "idle" };
+            return;
+          }
+          lastObjTap.current = { id: hit.obj.id, t: now };
+        }
+        if (hit.obj.locked) {
+          gesture.current = { kind: "idle" };
+          return;
+        }
         const nowDoc = useEditor.getState().doc!;
-        const originals = ids.map((id) => findObj(nowDoc, id)).filter((o): o is VecObj => !!o);
-        gesture.current = { kind: "move", ids, origin: raw, originals, copied: false };
+        const originals = ids.map((id) => findObj(nowDoc, id)).filter((o): o is VecObj => !!o && !o.locked);
+        gesture.current = { kind: "move", ids: originals.map((o) => o.id), origin: raw, originals, copied: false };
+        holdOrigin.current = { x: e.clientX, y: e.clientY };
+        hold.current = setTimeout(() => {
+          hold.current = null;
+          setMenu({ x: e.clientX, y: e.clientY, ids });
+          gesture.current = { kind: "idle" };
+          pointers.current.delete(e.pointerId);
+        }, 420);
       } else {
-        const ab = live.artboards?.find((a) => w.x >= a.x && w.y >= a.y && w.x <= a.x + a.width && w.y <= a.y + a.height);
-        if (ab) {
-          const dragBoard = st.selectedArtboardId === ab.id && st.selectedIds.length === 0;
-          st.selectArtboard(ab.id);
-          if (dragBoard) gesture.current = { kind: "artboard", id: ab.id, last: w, moved: false };
-        } else st.select([]);
+        const ab = live.artboards?.find((a) => raw.x >= a.x && raw.y >= a.y && raw.x <= a.x + a.width && raw.y <= a.y + a.height);
+        if (ab) st.selectArtboard(ab.id);
+        else st.select([]);
+        gesture.current = { kind: "shape", start: raw };
+        draft.current = { kind: "marquee", x: raw.x, y: raw.y, width: 0, height: 0 };
       }
       return;
     }
@@ -453,7 +590,7 @@ export function CanvasStage() {
         st.markDirty();
         return;
       }
-      const hit = hitTestDoc(live, w, st.zoom);
+      const hit = hitTestDoc(live, raw, st.zoom);
       if (hit) st.select([hit.obj.id]);
       st.setFill(st.fill.kind === "none" ? solid("#161618") : st.fill);
       if (!hit) st.setBackground(fillColor(st.fill));
@@ -461,7 +598,7 @@ export function CanvasStage() {
     }
 
     if (st.tool === "gradient") {
-      const hit = hitTestDoc(live, w, st.zoom);
+      const hit = hitTestDoc(live, raw, st.zoom);
       if (hit) {
         st.select([hit.obj.id]);
         st.checkpoint("漸層");
@@ -483,7 +620,7 @@ export function CanvasStage() {
         pixel: st.tool === "pixel-pencil",
       });
       gesture.current = { kind: "paint", last: w, key: t.key, w: t.width, h: t.height };
-      st.nudgeTick();
+      requestCanvasPaint();
       return;
     }
 
@@ -494,7 +631,20 @@ export function CanvasStage() {
       return;
     }
 
-    if (st.tool === "rect" || st.tool === "ellipse" || st.tool === "polygon" || st.tool === "star" || st.tool === "line" || st.tool === "marquee" || st.tool === "crop" || st.tool === "slice" || st.tool === "lasso") {
+    if (st.tool === "crop") {
+      toast.message("裁切尚未支援");
+      gesture.current = { kind: "idle" };
+      return;
+    }
+
+    if (st.tool === "lasso") {
+      gesture.current = { kind: "lasso", points: [w] };
+      draft.current = { kind: "path", points: [w], closed: true };
+      paint();
+      return;
+    }
+
+    if (st.tool === "rect" || st.tool === "ellipse" || st.tool === "polygon" || st.tool === "star" || st.tool === "line" || st.tool === "marquee" || st.tool === "slice") {
       gesture.current = { kind: "shape", start: w };
       draft.current = shapeDraft(st.tool, w, w, mods.constrain, mods.center, st.polygonSides, st.rectCorner);
       paint();
@@ -503,6 +653,9 @@ export function CanvasStage() {
 
   const onPointerMove = (e: PE<HTMLCanvasElement>) => {
     if (!pointers.current.has(e.pointerId)) return;
+    if (hold.current && holdOrigin.current) {
+      if (Math.hypot(e.clientX - holdOrigin.current.x, e.clientY - holdOrigin.current.y) > 8) clearHold();
+    }
     pointers.current.set(e.pointerId, { id: e.pointerId, x: e.clientX, y: e.clientY });
     const pts = [...pointers.current.values()];
     if (pts.length >= 2 || gesture.current.kind === "pinch") {
@@ -555,32 +708,66 @@ export function CanvasStage() {
       let guides: { axis: "x" | "y"; at: number }[] = [];
       if (st.snapOn && !mods.nosnap) {
         const translated = originals.map((o) => translateObj(o, dx, dy));
-        const u = unionBounds(translated.map(objBounds));
+        const u = unionBounds(translated.map(objWorldBounds));
         const snapped = snapBounds(live, u, st.zoom, ids, true);
         dx += snapped.bounds.x - u.x;
         dy += snapped.bounds.y - u.y;
         guides = snapped.guides;
       }
-      st.setSnapGuides(guides);
+      guidesRef.current = guides;
       const byId = new Map(originals.map((o) => [o.id, o]));
-      st.patchLive((o) => {
+      overlayMap.current = (o) => {
         const src = byId.get(o.id);
         return src ? translateObj(src, dx, dy) : o;
-      });
+      };
+      paint();
       return;
     }
     if (g.kind === "resize") {
-      const next = resizeObj(g.start, g.handle, w, mods.constrain);
-      st.patchLive((o) => (o.id === g.id ? next : o));
+      if (g.starts.some((o) => o.locked)) return;
+      if (g.starts.length === 1) {
+        const start = g.starts[0]!;
+        const local =
+          start.rotation && g.handle !== "start" && g.handle !== "end"
+            ? rotatePt(w, objCenter(start), (-start.rotation * Math.PI) / 180)
+            : w;
+        const next = resizeObj(start, g.handle, local, mods.constrain, mods.center);
+        overlayMap.current = (o) => (o.id === start.id ? next : o);
+      } else {
+        const nexts = scaleManyFromHandle(g.starts, g.box, g.handle, w, mods.constrain, mods.center);
+        const byId = new Map(nexts.map((o) => [o.id, o]));
+        overlayMap.current = (o) => byId.get(o.id) ?? o;
+      }
+      paint();
       return;
     }
     if (g.kind === "rotate") {
-      const ang = (Math.atan2(raw.y - g.origin.y, raw.x - g.origin.x) - g.startAng) * (180 / Math.PI);
-      st.patchLive((o) => (o.id === g.id ? { ...o, rotation: g.start.rotation + ang } : o));
+      let ang = (Math.atan2(raw.y - g.origin.y, raw.x - g.origin.x) - g.startAng) * (180 / Math.PI);
+      if (mods.constrain) {
+        const abs = snapAngleDeg((g.starts[0]?.rotation ?? 0) + ang);
+        ang = abs - (g.starts[0]?.rotation ?? 0);
+      }
+      if (g.starts.length === 1) {
+        const start = g.starts[0]!;
+        overlayMap.current = (o) => (o.id === start.id ? { ...start, rotation: start.rotation + ang } : o);
+      } else {
+        const byId = new Map(g.starts.map((o) => [o.id, rotateObjAround(o, g.origin, ang)]));
+        overlayMap.current = (o) => byId.get(o.id) ?? o;
+      }
+      paint();
       return;
     }
     if (g.kind === "shape") {
-      draft.current = shapeDraft(st.tool, g.start, w, mods.constrain, mods.center, st.polygonSides, st.rectCorner);
+      const marquee = st.tool === "move" || st.tool === "marquee";
+      draft.current = shapeDraft(
+        st.tool,
+        g.start,
+        w,
+        marquee ? false : mods.constrain,
+        marquee ? false : mods.center,
+        st.polygonSides,
+        st.rectCorner,
+      );
       paint();
       return;
     }
@@ -605,36 +792,48 @@ export function CanvasStage() {
         pixel: st.tool === "pixel-pencil",
       });
       gesture.current = { ...g, last: w };
-      st.nudgeTick();
+      requestCanvasPaint();
+      return;
+    }
+    if (g.kind === "lasso") {
+      const last = g.points[g.points.length - 1]!;
+      if (dist(last, w) < 2 / st.zoom) return;
+      const points = [...g.points, w];
+      gesture.current = { kind: "lasso", points };
+      draft.current = { kind: "path", points, closed: true };
+      paint();
       return;
     }
     if (g.kind === "node") {
       const obj = findObj(live, g.id);
       if (obj?.type === "path" && g.index < 0) {
         const next = sculptPath(obj, raw, 28 / st.zoom);
-        st.patchLive((o) => (o.id === g.id ? next : o));
+        overlayMap.current = (o) => (o.id === g.id ? next : o);
+        paint();
         return;
       }
-      st.patchLive((o) => {
+      overlayMap.current = (o) => {
         if (o.id !== g.id || o.type !== "path") return o;
         return { ...o, points: o.points.map((p, i) => (i === g.index ? { ...p, x: w.x, y: w.y } : p)) };
-      });
+      };
+      paint();
       return;
     }
     if (g.kind === "gradient") {
       const ang = (Math.atan2(raw.y - g.start.y, raw.x - g.start.x) * 180) / Math.PI;
       const a = fillColor(st.fill);
       const b = st.stroke.color;
-      st.patchLive((o) =>
+      overlayMap.current = (o) =>
         o.id === g.id
           ? { ...o, fill: { kind: "linear", angle: ang, stops: [{ offset: 0, color: a, opacity: 1 }, { offset: 1, color: b, opacity: 1 }] } }
-          : o,
-      );
+          : o;
+      paint();
     }
   };
 
   const onPointerUp = (e: PE<HTMLCanvasElement>) => {
     pointers.current.delete(e.pointerId);
+    clearHold();
     if (pointers.current.size < 2 && gesture.current.kind === "pinch") {
       pinchLast = null;
       gesture.current = { kind: "idle" };
@@ -643,7 +842,23 @@ export function CanvasStage() {
     const st = useEditor.getState();
     const g = gesture.current;
     const d = draft.current;
-    if (g.kind === "shape" && d) commitDraft(st.doc, d, st);
+    if (overlayMap.current && st.doc) {
+      const map = overlayMap.current;
+      overlayMap.current = null;
+      st.patchLive(map);
+    }
+    if (g.kind === "shape" && d) {
+      if (d.kind === "marquee") {
+        if (!marqueeTooSmall(d, st.zoom) && st.doc) {
+          const extra = objectsInRect(st.doc, d);
+          st.select(liveMods().constrain ? [...new Set([...st.selectedIds, ...extra])] : extra);
+        }
+      } else commitDraft(st.doc, d, st);
+    }
+    if (g.kind === "lasso" && g.points.length > 2 && st.doc) {
+      const extra = objectsInPolygon(st.doc, g.points);
+      st.select(liveMods().constrain ? [...new Set([...st.selectedIds, ...extra])] : extra);
+    }
     if (g.kind === "pencil" && g.points.length > 1) {
       const first = g.points[0]!;
       const last = g.points[g.points.length - 1]!;
@@ -654,13 +869,17 @@ export function CanvasStage() {
       st.addObject(makePath({ points, closed: autoClose, fill: autoClose ? st.fill : noneFill(), stroke: ink }));
     }
     if (g.kind === "move") {
-      const live = useEditor.getState();
-      if (live.doc && hasArtboards(live.doc)) live.patchLive((o) => (g.ids.includes(o.id) ? rehomeObject(o, live.doc!) : o));
-      live.markDirty();
+      if (g.copied) {
+        const live = useEditor.getState();
+        if (live.doc && hasArtboards(live.doc)) live.patchLive((o) => (g.ids.includes(o.id) ? rehomeObject(o, live.doc!) : o));
+        live.markDirty();
+      }
     }
     if (g.kind === "artboard" && g.moved) st.markDirty();
     if (g.kind === "ab-resize" || g.kind === "paint" || g.kind === "resize" || g.kind === "rotate" || g.kind === "node" || g.kind === "gradient") st.markDirty();
+    guidesRef.current = [];
     st.setSnapGuides([]);
+    overlayMap.current = null;
     draft.current = null;
     gesture.current = { kind: "idle" };
     paint();
@@ -671,10 +890,11 @@ export function CanvasStage() {
   const waiting = status === "loading" || !doc;
 
   return (
-    <div ref={hostRef} data-canvas-host className="relative min-h-0 flex-1 touch-none bg-paste">
+    <div ref={hostRef} data-canvas-host data-testid="canvas-stage" className="relative min-h-0 flex-1 touch-none bg-paste">
       <canvas
         ref={canvasRef}
-        className="block size-full touch-none"
+        data-testid="canvas"
+        className="relative z-[1] block size-full touch-none"
         onWheel={waiting ? undefined : onWheel}
         onPointerDown={waiting ? undefined : onPointerDown}
         onPointerMove={waiting ? undefined : onPointerMove}
@@ -711,6 +931,7 @@ export function CanvasStage() {
         <textarea
           autoFocus
           defaultValue={editing.text}
+          onFocus={(e) => e.currentTarget.scrollIntoView({ block: "center", behavior: "smooth" })}
           className="absolute resize-none bg-transparent p-0 text-ink outline-none"
           style={{
             left: editing.x * zoom + panX,
@@ -733,6 +954,8 @@ export function CanvasStage() {
           }}
         />
       ) : null}
+      {menu ? <ObjectMenu x={menu.x} y={menu.y} ids={menu.ids} onClose={() => setMenu(null)} /> : null}
+      {!waiting && !preview ? <SiteOverlay /> : null}
     </div>
   );
 }

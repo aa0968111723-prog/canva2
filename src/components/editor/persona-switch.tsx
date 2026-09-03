@@ -9,15 +9,16 @@ const ITEMS: { id: Persona; label: string }[] = [
 
 export function PersonaSwitch({ value, onChange }: { value: Persona; onChange: (p: Persona) => void }) {
   return (
-    <div className="flex h-9 shrink-0 rounded-md bg-elevated p-0.5" data-testid="persona-switch">
+    <div className="flex h-11 shrink-0 rounded-md bg-elevated p-0.5" data-testid="persona-switch" role="group" aria-label="工作模式">
       {ITEMS.map((it) => (
         <button
           key={it.id}
           type="button"
           data-testid={`persona-${it.id}`}
+          aria-pressed={value === it.id}
           onClick={() => onChange(it.id)}
           className={cn(
-            "h-8 rounded-sm px-2.5 text-xs font-medium",
+            "h-10 flex-1 rounded-sm px-2.5 text-xs font-medium",
             value === it.id ? "bg-surface text-fg" : "text-muted hover:text-fg",
           )}
         >
