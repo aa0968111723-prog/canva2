@@ -5,6 +5,7 @@ export type WorkspacePrefs = {
   showGuides?: boolean;
   showGrid?: boolean;
   cmdPos?: { left: number; bottom: number };
+  ignoredAudit?: Record<string, string[]>;
 };
 
 export function loadWorkspacePrefs(): WorkspacePrefs {

@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { extractSite, type SiteExtract } from "@/lib/commands/site";
-import { classifyFrameHeaders } from "@/lib/site/frame";
+import { classifyFrameHeaders, frameFlagsFromSiteUrl } from "@/lib/site/frame";
 import type { FrameStatus } from "@/lib/documents/types";
 import { isMockSitePath, publicHttpUrl, sanitizeSiteUrl } from "@/lib/site/url";
 
@@ -30,25 +30,35 @@ function emptyExtract(url: string, hostname: string): SiteExtract {
 }
 
 function mockSiteProbe(url: URL, embedder: string, stripped: string[]): SiteProbe {
-  const embed = url.searchParams.get("embed") || url.searchParams.get("frame") || "allow";
-  const csp = url.searchParams.get("csp");
-  const denied = embed === "deny";
-  const cspNone = csp === "none";
-  const mixed = embedder.startsWith("https:") && url.protocol === "http:";
+  const flags = frameFlagsFromSiteUrl(url);
+  const mixed = flags.mixed || (embedder.startsWith("https:") && url.protocol === "http:");
   const frame = classifyFrameHeaders({
-    xFrameOptions: denied ? "DENY" : embed === "sameorigin" ? "SAMEORIGIN" : null,
-    csp: cspNone ? "frame-ancestors 'none'" : null,
+    xFrameOptions: flags.xFrameOptions,
+    csp: flags.csp,
     embedderOrigin: embedder,
     targetOrigin: url.origin,
     mixed,
-    httpStatus: 200,
+    httpStatus: flags.httpStatus,
+    timedOut: flags.timedOut,
+    offline: flags.offline,
   });
+  const blocked = frame.state !== "ok";
   return {
     url: url.toString(),
     sanitizedUrl: url.toString(),
     origin: url.origin,
-    title: denied ? "青田市集（拒絕嵌入）" : cspNone ? "青田市集（CSP 拒絕）" : "青田市集",
-    description: "青田工作室的場次看板與內部工具。這是 Folio 用來實測 Live / Snapshot / Cooperative 的自架網站。",
+    title: flags.offline
+      ? "青田市集（離線）"
+      : flags.timedOut
+        ? "青田市集（逾時）"
+        : flags.xFrameOptions === "DENY"
+          ? "青田市集（拒絕嵌入）"
+          : flags.csp
+            ? "青田市集（CSP 拒絕）"
+            : "青田市集",
+    description: blocked
+      ? frame.reason
+      : "青田工作室的場次看板與內部工具。這是 Folio 用來實測 Live / Snapshot / Cooperative 的自架網站。",
     themeColor: "#1b3a2f",
     headings: ["目前模式", "今日場次", "公開 token"],
     colors: ["#1b3a2f", "#c4a574", "#f4efe6", "#17241e"],

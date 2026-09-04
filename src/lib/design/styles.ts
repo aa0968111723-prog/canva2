@@ -76,6 +76,8 @@ export function styleFromText(obj: TextObj, name: string): TextStyle {
     align: obj.align,
     color,
     fillTokenId,
+    paragraphSpacing: obj.paragraphSpacing,
+    list: obj.list,
   };
 }
 
@@ -94,6 +96,8 @@ export function applyTextStyle(obj: VecObj, style: TextStyle, doc?: FolioDoc): V
     styleId: style.id,
     fillTokenId: style.fillTokenId ?? obj.fillTokenId,
     fill: color ? { kind: "solid", color, opacity: obj.fill.kind === "solid" ? obj.fill.opacity : 1 } : obj.fill,
+    paragraphSpacing: style.paragraphSpacing ?? obj.paragraphSpacing,
+    list: style.list ?? obj.list,
   };
 }
 

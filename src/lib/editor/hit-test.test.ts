@@ -27,6 +27,7 @@ describe("hit-test", () => {
     assert.equal(hitHandle(r, { x: 40, y: 20 }, 1), "se");
     assert.equal(hitHandle(r, { x: 20, y: 10 }, 1), "body");
     assert.ok(handleHitRadius(r, 1) < 8);
+    assert.ok(handleHitRadius(r, 1, "coarse") > handleHitRadius(r, 1, "fine"));
   });
 
   it("rotated body uses degrees, not the AABB", () => {

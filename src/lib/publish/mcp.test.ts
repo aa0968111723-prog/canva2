@@ -125,6 +125,7 @@ describe("MCP JSON-RPC server", () => {
       "get_website_status",
       "create_version",
       "preview_changes",
+      "adapt_artboard",
       "apply_changes",
       "export_artboard",
       "publish_document",

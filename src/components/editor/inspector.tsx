@@ -1,53 +1,65 @@
-import { type ReactNode } from "react";
-import { Copy, Eye, EyeOff, Lock, LockOpen, PanelRightClose, Trash2 } from "lucide-react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignEndHorizontal,
+  AlignEndVertical,
+  AlignHorizontalSpaceAround,
+  AlignStartHorizontal,
+  AlignStartVertical,
+  AlignVerticalSpaceAround,
+  Copy,
+  Eye,
+  EyeOff,
+  Lock,
+  LockOpen,
+  PanelRightClose,
+  Trash2,
+} from "lucide-react";
+import {
+  AppearancePanel,
   ColorPanel,
   ExportBlock,
   HistoryPanel,
+  ImagePropsPanel,
   LayersPanel,
   NavigatorPanel,
   StrokePanel,
+  TextPropsPanel,
   TransformPanel,
 } from "@/components/editor/studio-panels";
-import { DesignSystemPanel } from "@/components/editor/design-system-panel";
+import { DesignSystemPanel, InstanceActions } from "@/components/editor/design-system-panel";
 import { AuditPanel } from "@/components/editor/audit-panel";
 import { McpPanel } from "@/components/editor/mcp-panel";
+import { AssetsPanel } from "@/components/editor/assets-panel";
 import { PersonaSwitch } from "@/components/editor/persona-switch";
 import { ImportSiteForm } from "@/components/editor/import-site-form";
 import { SitePanel } from "@/components/editor/site-panel";
-import { Button } from "@/components/ui/button";
 import { exportFrame } from "@/lib/documents/artboards";
 import { sourceOfArtboard } from "@/lib/site/source";
-import { TOOL_LABEL } from "@/lib/editor/catalog";
+import { OBJECT_TYPE_LABEL, TOOL_LABEL } from "@/lib/editor/catalog";
 import { selectedObjects } from "@/lib/editor/arrange";
-import { auditDoc, auditSummary } from "@/lib/design/audit";
+import { mixedValue, objectLabel } from "@/lib/editor/layer-tree";
+import { isComponentInstance, isMainInstance } from "@/lib/design/components";
 import { CONSTRAINT_H, CONSTRAINT_V } from "@/lib/design/constraints";
+import { auditDoc, auditSummary } from "@/lib/design/audit";
 import type { Constraints } from "@/lib/documents/types";
 import { useEditor } from "@/lib/editor/store";
 import { fitCanvas } from "@/components/editor/use-layout";
 import { cn } from "@/lib/utils";
 
-export type InspectTab = "props" | "layers" | "boards" | "system" | "audit" | "mcp";
+export type InspectTab = "props" | "layers" | "boards" | "system" | "audit" | "mcp" | "assets" | "history";
 
 const TABS: { id: InspectTab; label: string }[] = [
   { id: "props", label: "屬性" },
   { id: "layers", label: "圖層" },
   { id: "boards", label: "畫板" },
+  { id: "assets", label: "素材" },
   { id: "system", label: "系統" },
+  { id: "history", label: "歷史" },
   { id: "audit", label: "檢查" },
   { id: "mcp", label: "代理" },
 ];
-
-const TYPE_LABEL: Record<string, string> = {
-  rect: "矩形",
-  ellipse: "橢圓",
-  line: "直線",
-  path: "路徑",
-  polygon: "多邊形",
-  text: "文字",
-  slice: "切片",
-  group: "群組",
-};
 
 export function Inspector({
   tab,
@@ -118,11 +130,13 @@ export function Inspector({
           </button>
         )}
       </div>
-      <div className={cn("min-h-0 p-3", variant === "docked" ? "flex-1 overflow-y-auto" : "")}>
-        {tab === "props" ? <PropsTab /> : null}
+      <div className={cn("min-h-0", variant === "docked" ? "flex-1 overflow-y-auto p-3" : "p-2")}>
+        {tab === "props" ? <PropsTab compact={variant === "sheet"} /> : null}
         {tab === "layers" ? <LayersPanel /> : null}
         {tab === "boards" ? <NavigatorPanel /> : null}
+        {tab === "assets" ? <AssetsPanel /> : null}
         {tab === "system" ? <DesignSystemPanel /> : null}
+        {tab === "history" ? <HistoryPanel /> : null}
         {tab === "audit" ? <AuditAndMore /> : null}
         {tab === "mcp" ? <McpPanel /> : null}
       </div>
@@ -130,16 +144,32 @@ export function Inspector({
   );
 }
 
-function PropsTab() {
+function PropsTab({ compact }: { compact?: boolean }) {
   const doc = useEditor((s) => s.doc);
   const ids = useEditor((s) => s.selectedIds);
   const abId = useEditor((s) => s.selectedArtboardId);
   const tool = useEditor((s) => s.tool);
   const persona = useEditor((s) => s.persona);
-  const obj = doc && ids[0] ? selectedObjects(doc, ids)[0] : null;
+  const pendingRenameId = useEditor((s) => s.pendingRenameId);
+  const objs = doc && ids.length ? selectedObjects(doc, ids) : [];
+  const obj = objs[0] ?? null;
   const board = doc?.artboards?.find((a) => a.id === abId);
   const frame = doc ? exportFrame(doc, abId) : null;
   const source = doc && board ? sourceOfArtboard(doc, board) : null;
+  const nameRef = useRef<HTMLInputElement>(null);
+  const [nameDraft, setNameDraft] = useState(obj?.name ?? "");
+  const objId = obj?.id;
+  const objName = obj?.name;
+
+  useEffect(() => {
+    setNameDraft(ids.length === 1 && objName ? objName : "");
+  }, [ids, objId, objName]);
+
+  useEffect(() => {
+    if (!pendingRenameId || ids.length !== 1 || pendingRenameId !== ids[0]) return;
+    nameRef.current?.focus();
+    nameRef.current?.select();
+  }, [pendingRenameId, ids]);
 
   if (!doc) {
     return <p className="text-sm text-muted">文件載入中…</p>;
@@ -156,20 +186,45 @@ function PropsTab() {
               : `點畫布選物件，或選「${TOOL_LABEL[tool]}」開始畫。雙指縮放移動畫布。`}
           </p>
         </div>
-        {source ? <SitePanel source={source} /> : null}
+        {source ? <SitePanel key={source.id} source={source} /> : null}
         {board ? <TransformPanel /> : null}
+        <AssetsPanel />
         {persona === "export" ? <ExportBlock /> : null}
       </div>
     );
   }
 
+  const types = mixedValue(objs.map((o) => o.type));
+  const typeLabel = types.mixed ? "混合類型" : (OBJECT_TYPE_LABEL[obj.type] ?? obj.type);
+  const nameValue = ids.length === 1 ? objectLabel(obj) : `${ids.length} 個物件`;
+
   return (
-    <div className="flex flex-col gap-5">
-      <div>
-        <p className="text-sm font-medium">{ids.length > 1 ? `${ids.length} 個物件` : obj.name}</p>
-        <p className="mt-0.5 font-mono text-2xs text-muted">
-          {TYPE_LABEL[obj.type] ?? obj.type}
-          {obj.type === "group" && obj.componentId ? " · 元件實例" : ""}
+    <div className={cn("flex flex-col", compact ? "gap-3" : "gap-5")} data-testid="inspect-props">
+      <div className="flex flex-col gap-1.5">
+        <input
+          ref={nameRef}
+          data-testid="inspect-name"
+          value={ids.length === 1 ? nameDraft : nameValue}
+          disabled={ids.length !== 1}
+          aria-label="物件名稱"
+          onChange={(e) => setNameDraft(e.target.value)}
+          onBlur={() => {
+            if (ids[0] && nameDraft.trim() && nameDraft.trim() !== obj.name) useEditor.getState().renameObject(ids[0], nameDraft);
+            else useEditor.getState().beginRename(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+            if (e.key === "Escape") {
+              setNameDraft(obj.name);
+              useEditor.getState().beginRename(null);
+              (e.target as HTMLInputElement).blur();
+            }
+          }}
+          className="h-11 w-full rounded-md border border-border bg-elevated px-2 text-sm font-medium text-fg outline-none disabled:text-muted"
+        />
+        <p className="font-mono text-2xs text-muted">
+          {typeLabel}
+          {obj.type === "group" && obj.componentId ? (isMainInstance(obj) ? " · 主元件" : " · 元件實例") : ""}
           {obj.styleId ? " · 樣式" : ""}
         </p>
       </div>
@@ -180,7 +235,7 @@ function PropsTab() {
           onClick={() => useEditor.getState().duplicateSelection()}
         >
           <Copy className="size-3.5" />
-          複製
+          {compact ? null : "複製"}
         </button>
         <button
           type="button"
@@ -206,19 +261,11 @@ function PropsTab() {
           onClick={() => useEditor.getState().deleteSelection()}
         >
           <Trash2 className="size-3.5" />
-          刪除
+          {compact ? null : "刪除"}
         </button>
       </div>
-      <div className="flex flex-col gap-1">
-        {obj.type === "text" ? (
-          <button
-            type="button"
-            className="h-11 rounded-md border border-border text-2xs text-fg hover:bg-elevated"
-            onClick={() => useEditor.getState().dispatch({ op: "createStyle", objectId: obj.id }, "canvas")}
-          >
-            從選取建立文字樣式
-          </button>
-        ) : null}
+      {ids.length >= 2 ? <AlignBits n={ids.length} /> : null}
+      {isComponentInstance(obj) ? <InstanceActions obj={obj} ids={ids} compact={compact} /> : (
         <button
           type="button"
           className="h-11 rounded-md border border-border text-2xs text-fg hover:bg-elevated"
@@ -226,13 +273,64 @@ function PropsTab() {
         >
           從選取建立元件
         </button>
-      </div>
+      )}
+      {!compact && obj.type === "text" && ids.length === 1 && !isComponentInstance(obj) ? (
+        <button
+          type="button"
+          className="h-11 rounded-md border border-border text-2xs text-fg hover:bg-elevated"
+          onClick={() => useEditor.getState().dispatch({ op: "createStyle", objectId: obj.id }, "canvas")}
+        >
+          從選取建立文字樣式
+        </button>
+      ) : null}
       <TransformPanel />
-      <ConstraintBits ids={ids} constraints={obj.constraints} />
+      <AppearancePanel />
+      <ImagePropsPanel />
+      <TextPropsPanel />
+      <ConstraintBits ids={ids} constraints={mixedValue(objs.map((o) => `${o.constraints?.horizontal ?? "left"}/${o.constraints?.vertical ?? "top"}`)).mixed ? undefined : obj.constraints} />
       <ColorPanel />
       <StrokePanel />
       {persona === "export" ? <ExportBlock /> : null}
     </div>
+  );
+}
+
+function AlignBits({ n }: { n: number }) {
+  const hit = "flex size-11 items-center justify-center rounded-md text-muted hover:bg-elevated hover:text-fg";
+  return (
+    <section data-testid="inspect-align">
+      <p className="mb-1.5 text-2xs font-medium uppercase tracking-wider text-subtle">對齊</p>
+      <div className="grid grid-cols-6 gap-0.5">
+        <button type="button" className={hit} aria-label="左對齊" title="左對齊" onClick={() => useEditor.getState().alignSelection("left")}>
+          <AlignStartVertical className="size-3.5" />
+        </button>
+        <button type="button" className={hit} aria-label="水平置中" title="水平置中" onClick={() => useEditor.getState().alignSelection("hcenter")}>
+          <AlignCenterVertical className="size-3.5" />
+        </button>
+        <button type="button" className={hit} aria-label="右對齊" title="右對齊" onClick={() => useEditor.getState().alignSelection("right")}>
+          <AlignEndVertical className="size-3.5" />
+        </button>
+        <button type="button" className={hit} aria-label="上對齊" title="上對齊" onClick={() => useEditor.getState().alignSelection("top")}>
+          <AlignStartHorizontal className="size-3.5" />
+        </button>
+        <button type="button" className={hit} aria-label="垂直置中" title="垂直置中" onClick={() => useEditor.getState().alignSelection("vcenter")}>
+          <AlignCenterHorizontal className="size-3.5" />
+        </button>
+        <button type="button" className={hit} aria-label="下對齊" title="下對齊" onClick={() => useEditor.getState().alignSelection("bottom")}>
+          <AlignEndHorizontal className="size-3.5" />
+        </button>
+      </div>
+      {n >= 3 ? (
+        <div className="mt-1 flex gap-0.5">
+          <button type="button" className={cn(hit, "flex-1")} aria-label="水平分布" title="水平分布" onClick={() => useEditor.getState().distributeSelection("h")}>
+            <AlignHorizontalSpaceAround className="size-3.5" />
+          </button>
+          <button type="button" className={cn(hit, "flex-1")} aria-label="垂直分布" title="垂直分布" onClick={() => useEditor.getState().distributeSelection("v")}>
+            <AlignVerticalSpaceAround className="size-3.5" />
+          </button>
+        </div>
+      ) : null}
+    </section>
   );
 }
 
@@ -302,6 +400,15 @@ function WorkspaceBits() {
         <p className="mb-2 font-mono text-sm tabular-nums text-muted">{Math.round(zoom * 100)}%</p>
         <div className="flex flex-wrap gap-1">
           <Mini onClick={() => fitCanvas()}>符合畫面</Mini>
+          <Mini
+            onClick={() => {
+              const el = document.querySelector("[data-canvas-host]");
+              const r = el?.getBoundingClientRect();
+              if (r) useEditor.getState().fitSelection(r.width, r.height);
+            }}
+          >
+            選取
+          </Mini>
           <Mini onClick={() => useEditor.getState().setView({ zoom: 1 })}>100%</Mini>
           <Mini pressed={snapOn} onClick={() => useEditor.getState().toggleSnap()}>
             吸附
@@ -329,19 +436,6 @@ function WorkspaceBits() {
           把自架網站放進畫板。Live 是 iframe，Snapshot 是你上傳的截圖，Cooperative 要對方安裝 SDK。這與已發布設計的 /embed 頁分開。
         </p>
         <ImportSiteForm />
-      </section>
-
-      <section>
-        <p className="mb-2 text-2xs font-medium uppercase tracking-wider text-subtle">指令紀錄</p>
-        <HistoryPanel />
-        <Button
-          className="mt-3 w-full"
-          variant="outline"
-          data-testid="publish-open"
-          onClick={() => useEditor.getState().setPublishOpen(true)}
-        >
-          預覽與發布
-        </Button>
       </section>
     </div>
   );

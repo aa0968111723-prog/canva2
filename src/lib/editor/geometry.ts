@@ -37,10 +37,15 @@ export function objBounds(obj: VecObj): Bounds {
     return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
   }
   if (obj.type === "text") {
-    return { x: obj.x, y: obj.y, width: obj.width, height: obj.fontSize * obj.lineHeight * (obj.text.split("\n").length || 1) };
+    const autoH = obj.fontSize * (obj.lineHeight || 1.2) * Math.max(1, obj.text.split("\n").length);
+    const height = obj.autoHeight === false && obj.height && obj.height > 0 ? obj.height : autoH;
+    return { x: obj.x, y: obj.y, width: obj.width, height };
   }
   if (obj.type === "group") return { x: obj.x, y: obj.y, width: obj.width, height: obj.height };
-  return { x: obj.x, y: obj.y, width: "width" in obj ? obj.width : 0, height: "height" in obj ? obj.height : 0 };
+  if ("width" in obj && "height" in obj && typeof obj.height === "number") {
+    return { x: obj.x, y: obj.y, width: obj.width, height: obj.height };
+  }
+  return { x: obj.x, y: obj.y, width: "width" in obj ? obj.width : 0, height: 0 };
 }
 
 export function objWorldBounds(obj: VecObj): Bounds {
@@ -67,6 +72,34 @@ export function snapAngleDeg(deg: number, step = 15) {
 
 export function boundsIntersect(a: Bounds, b: Bounds) {
   return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+}
+
+export function boundsContains(outer: Bounds, inner: Bounds) {
+  return (
+    inner.x >= outer.x - 0.01 &&
+    inner.y >= outer.y - 0.01 &&
+    inner.x + inner.width <= outer.x + outer.width + 0.01 &&
+    inner.y + inner.height <= outer.y + outer.height + 0.01
+  );
+}
+
+export function boundsOverlapAxis(a: Bounds, b: Bounds, axis: "x" | "y", pad = 0) {
+  if (axis === "x") return a.x - pad < b.x + b.width && b.x - pad < a.x + a.width;
+  return a.y - pad < b.y + b.height && b.y - pad < a.y + a.height;
+}
+
+export function intersectBounds(a: Bounds, b: Bounds): Bounds | null {
+  const x = Math.max(a.x, b.x);
+  const y = Math.max(a.y, b.y);
+  const r = Math.min(a.x + a.width, b.x + b.width);
+  const btm = Math.min(a.y + a.height, b.y + b.height);
+  if (r <= x || btm <= y) return null;
+  return { x, y, width: r - x, height: btm - y };
+}
+
+export function keepRatioFor(obj: { type: string }, constrain: boolean) {
+  if (obj.type === "image") return !constrain;
+  return constrain;
 }
 
 export function unionBounds(list: Bounds[]): Bounds {
@@ -220,6 +253,20 @@ export function resizeObj(
     return handle === "start" ? { ...obj, x: next.x, y: next.y } : { ...obj, x2: next.x, y2: next.y };
   }
   const b = objBounds(obj);
+  if (obj.type === "text") {
+    const corner = handle.length === 2;
+    const next = applyBoundsResize(b, handle, local, keepRatio && corner, fromCenter);
+    if (keepRatio && corner) {
+      const origin = fromCenter ? { x: b.x + b.width / 2, y: b.y + b.height / 2 } : handleOrigin(b, handle);
+      return scaleObj(obj, next.width / (b.width || 1), next.height / (b.height || 1), origin);
+    }
+    const out = { ...obj, x: next.x, y: next.y, width: Math.max(8, next.width) };
+    if (handle.includes("n") || handle.includes("s")) {
+      out.height = Math.max(obj.fontSize, next.height);
+      out.autoHeight = false;
+    }
+    return out;
+  }
   const next = applyBoundsResize(b, handle, local, keepRatio, fromCenter);
   const sx = next.width / (b.width || 1);
   const sy = next.height / (b.height || 1);
@@ -347,7 +394,7 @@ export function scaleObj(obj: VecObj, sx: number, sy: number, origin: Pt): VecOb
   }
   const next = { ...obj, x: mapX(obj.x), y: mapY(obj.y) };
   if ("width" in next) (next as { width: number }).width = Math.max(1, next.width * Math.abs(sx));
-  if ("height" in next) (next as { height: number }).height = Math.max(1, next.height * Math.abs(sy));
+  if ("height" in next && typeof next.height === "number") (next as { height: number }).height = Math.max(1, next.height * Math.abs(sy));
   if (next.type === "text") next.fontSize = Math.max(8, next.fontSize * Math.abs(sy));
   return next;
 }
@@ -391,4 +438,37 @@ export function pathBounds(points: Pt[]): Bounds {
     maxY = Math.max(maxY, p.y);
   }
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+export function flipMany(objs: VecObj[], axis: "h" | "v"): VecObj[] {
+  const box = unionBounds(objs.map(objWorldBounds));
+  const origin = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  return objs.map((o) => flipOne(o, axis, origin));
+}
+
+function flipOne(obj: VecObj, axis: "h" | "v", origin: Pt): VecObj {
+  const mapX = (x: number) => (axis === "h" ? origin.x - (x - origin.x) : x);
+  const mapY = (y: number) => (axis === "v" ? origin.y - (y - origin.y) : y);
+  const rot = -obj.rotation;
+  if (obj.type === "line") {
+    return { ...obj, x: mapX(obj.x), y: mapY(obj.y), x2: mapX(obj.x2), y2: mapY(obj.y2), rotation: rot };
+  }
+  if (obj.type === "path") {
+    return {
+      ...obj,
+      x: mapX(obj.x),
+      y: mapY(obj.y),
+      points: obj.points.map((p) => ({ ...p, x: mapX(p.x), y: mapY(p.y) })),
+      rotation: rot,
+    };
+  }
+  const x1 = mapX(obj.x);
+  const y1 = mapY(obj.y);
+  const x2 = "width" in obj ? mapX(obj.x + obj.width) : x1;
+  const y2 = "height" in obj && typeof obj.height === "number" ? mapY(obj.y + obj.height) : y1;
+  const next = { ...obj, x: Math.min(x1, x2), y: Math.min(y1, y2), rotation: rot };
+  if ("width" in next) (next as { width: number }).width = Math.max(1, Math.abs(x2 - x1));
+  if ("height" in next && typeof next.height === "number") (next as { height: number }).height = Math.max(1, Math.abs(y2 - y1));
+  if (next.type === "group") next.children = obj.type === "group" ? obj.children.map((c) => flipOne(c, axis, origin)) : next.children;
+  return next;
 }

@@ -32,10 +32,11 @@ export const STUDIO_LABEL: Record<StudioId, string> = {
   system: "系統",
   audit: "檢查",
   mcp: "代理",
+  assets: "素材",
 };
 
 export const VECTOR_GROUPS: ToolGroup[] = [
-  { id: "select", tools: ["move", "node"] },
+  { id: "select", tools: ["move", "node", "crop"] },
   { id: "draw", tools: ["pen", "pencil"] },
   { id: "shape", tools: ["rect", "ellipse", "polygon", "star", "line"] },
   { id: "type", tools: ["text"] },
@@ -61,6 +62,18 @@ export function groupsFor(persona: Persona): ToolGroup[] {
 export function toolsInPersona(persona: Persona): ToolId[] {
   return groupsFor(persona).flatMap((g) => g.tools);
 }
+
+export const OBJECT_TYPE_LABEL: Record<string, string> = {
+  rect: "矩形",
+  ellipse: "橢圓",
+  line: "直線",
+  path: "路徑",
+  polygon: "多邊形",
+  text: "文字",
+  slice: "切片",
+  group: "群組",
+  image: "圖片",
+};
 
 export const FONT_CHOICES = [
   { id: "Instrument Sans", label: "Sans" },

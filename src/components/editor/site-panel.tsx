@@ -60,6 +60,16 @@ export function SitePanel({ source }: { source: ExternalSource }) {
           {frameStateLabel(source.frameStatus.state)} · {source.frameStatus.reason}
         </p>
       ) : null}
+      {source.frameStatus && source.mode !== "snapshot" && source.frameStatus.state !== "ok" ? (
+        <Button
+          variant="outline"
+          className="h-11"
+          data-testid="site-panel-fallback-snapshot"
+          onClick={() => patch({ mode: "snapshot", interactive: false })}
+        >
+          改用 Snapshot 上傳截圖
+        </Button>
+      ) : null}
       {source.mode === "cooperative" ? (
         <p className="text-2xs text-muted" data-testid="site-coop-status">
           {source.coopStatus === "connected"
@@ -106,6 +116,39 @@ export function SitePanel({ source }: { source: ExternalSource }) {
           onChange={(e) => patch({ zoom: Number(e.target.value) })}
         />
       </label>
+
+      {source.mode === "snapshot" ? (
+        <p className="text-2xs leading-relaxed text-muted">
+          在畫布上標註、框選與測量。填色工具會從截圖取色，不會假裝去截 iframe。
+        </p>
+      ) : null}
+      {(source.palette ?? []).length ? (
+        <div>
+          <span className="mb-1.5 block text-2xs font-medium uppercase tracking-wider text-subtle">配色</span>
+          <div className="flex flex-wrap gap-1" data-testid="site-palette">
+            {(source.palette ?? []).map((c) => (
+              <button
+                key={c}
+                type="button"
+                title={c}
+                aria-label={`套用 ${c}`}
+                className="flex h-11 items-center gap-1.5 rounded-md bg-elevated px-2 font-mono text-2xs"
+                onClick={() => {
+                  const st = useEditor.getState();
+                  st.setFill({ kind: "solid", color: c, opacity: 1 });
+                  if (st.selectedIds.length) {
+                    const r = st.dispatch({ op: "updateColor", ids: st.selectedIds, target: "fill", color: c }, "canvas");
+                    if (!r.ok) toast.error(r.error?.message ?? "無法套用顏色");
+                  }
+                }}
+              >
+                <span className="size-4 rounded-xs border border-border" style={{ background: c }} />
+                {c}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       {source.mode !== "snapshot" ? (
         <label className="flex h-11 items-center gap-2 text-sm">
@@ -348,7 +391,7 @@ export function SiteListHint() {
   const abId = useEditor((s) => s.selectedArtboardId);
   const board = doc?.artboards?.find((a) => a.id === abId);
   const source = board && doc ? sourceOfArtboard(doc, board) : null;
-  if (source) return <SitePanel source={source} />;
+  if (source) return <SitePanel key={source.id} source={source} />;
   const sources = doc?.sources ?? [];
   if (!sources.length) return null;
   return (

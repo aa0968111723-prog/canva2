@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Loader2, Plug, PlugZap, ShieldAlert, Trash2 } from "lucide-react";
+import { Loader2, Plug, PlugZap, ShieldAlert, Square, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { mcpStatusLabel, useMcp } from "@/lib/editor/mcp-store";
@@ -22,6 +22,12 @@ export function McpPanel() {
     if (!hydrated) void useMcp.getState().hydrate();
   }, [hydrated]);
 
+  useEffect(() => {
+    return () => {
+      useMcp.getState().stopSession();
+    };
+  }, []);
+
   return (
     <div className="flex flex-col gap-5" data-testid="mcp-panel">
       <div>
@@ -29,6 +35,25 @@ export function McpPanel() {
         <p className="mt-1 text-sm leading-relaxed text-muted">
           連到外部 MCP 搜尋參考、讀品牌規範、檢查設計。密鑰只留在伺服器。修改一定先預覽，確認後才寫入稿件。
         </p>
+        <div className="mt-2 flex gap-1">
+          <button
+            type="button"
+            data-testid="mcp-stop"
+            className="flex h-11 flex-1 items-center justify-center gap-1 rounded-md bg-elevated px-2 text-2xs text-fg"
+            onClick={() => useMcp.getState().stopSession()}
+          >
+            <Square className="size-3.5" />
+            停止 AI
+          </button>
+          <button
+            type="button"
+            data-testid="mcp-clear"
+            className="flex h-11 flex-1 items-center justify-center gap-1 rounded-md bg-elevated px-2 text-2xs text-fg"
+            onClick={() => useMcp.getState().clearTranscript()}
+          >
+            清空對話
+          </button>
+        </div>
       </div>
 
       {error ? (

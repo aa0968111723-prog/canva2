@@ -1,22 +1,26 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronLeft, ChevronRight, Eye, Maximize2, Minus, Plus, Redo2, Undo2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, CircleHelp, Eye, Maximize2, Minus, Plus, Redo2, Undo2, X } from "lucide-react";
 import { AddArtboardSheet } from "@/components/editor/add-artboard-sheet";
+import { AdaptArtboardSheet } from "@/components/editor/adapt-artboard-sheet";
 import { ArtboardStrip } from "@/components/editor/artboard-strip";
 import { CanvasStage } from "@/components/editor/canvas-stage";
 import { ChromeBtn } from "@/components/editor/chrome-btn";
+import { CommandPalette } from "@/components/editor/command-palette";
 import { CommandSheet } from "@/components/editor/command-sheet";
+import { ShortcutOverlay } from "@/components/editor/shortcut-overlay";
 import { ContextBar } from "@/components/editor/context-bar";
 import { Inspector, type InspectTab } from "@/components/editor/inspector";
 import { PhoneDock } from "@/components/editor/phone-dock";
 import { ProposalBanner } from "@/components/editor/proposal-banner";
 import { PublishSheet } from "@/components/editor/publish-sheet";
 import { StatusBar } from "@/components/editor/status-bar";
+import { StudioPanel } from "@/components/editor/studio-panels";
+import { StudioRail } from "@/components/editor/studio-rail";
 import { ToolRail } from "@/components/editor/tool-rail";
 import { fitCanvas, useWorkspaceLayout } from "@/components/editor/use-layout";
 import { exportFrame, hasArtboards } from "@/lib/documents/artboards";
 import { sourceOfArtboard, SITE_MODE_META } from "@/lib/site/source";
-import { clamp } from "@/lib/editor/geometry";
 import { useEditor } from "@/lib/editor/store";
 import { useMcp } from "@/lib/editor/mcp-store";
 import { cn } from "@/lib/utils";
@@ -32,12 +36,14 @@ export function EditorShell({ docId }: { docId: string }) {
   const leftCollapsed = useEditor((s) => s.leftCollapsed);
   const rightCollapsed = useEditor((s) => s.rightCollapsed);
   const addBoardOpen = useEditor((s) => s.addBoardOpen);
+  const adaptOpen = useEditor((s) => s.adaptOpen);
   const publishOpen = useEditor((s) => s.publishOpen);
   const selectedArtboardId = useEditor((s) => s.selectedArtboardId);
   const snapOn = useEditor((s) => s.snapOn);
   const showGuides = useEditor((s) => s.showGuides);
   const showGrid = useEditor((s) => s.showGrid);
   const editingTextId = useEditor((s) => s.editingTextId);
+  const pendingRenameId = useEditor((s) => s.pendingRenameId);
   const load = useEditor((s) => s.load);
   const close = useEditor((s) => s.close);
   const [inspectTab, setInspectTab] = useState<InspectTab>("props");
@@ -47,9 +53,26 @@ export function EditorShell({ docId }: { docId: string }) {
     void load(docId);
     void useMcp.getState().hydrate();
     return () => {
+      useMcp.getState().stopSession();
       void close();
     };
   }, [docId, load, close]);
+
+  useEffect(() => {
+    const flush = () => {
+      void useEditor.getState().flush();
+      void useEditor.getState().flushDraft();
+    };
+    const onHide = () => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    window.addEventListener("beforeunload", flush);
+    document.addEventListener("visibilitychange", onHide);
+    return () => {
+      window.removeEventListener("beforeunload", flush);
+      document.removeEventListener("visibilitychange", onHide);
+    };
+  }, [docId]);
 
   useEffect(() => {
     const prev = document.body.style.overflow;
@@ -68,7 +91,14 @@ export function EditorShell({ docId }: { docId: string }) {
   }, [editingTextId]);
 
   useEffect(() => {
+    if (!pendingRenameId) return;
+    if (phone) setSheet("props");
+    else setInspectTab("props");
+  }, [pendingRenameId, phone]);
+
+  useEffect(() => {
     if (!phone) return;
+    if (useEditor.getState().editingTextId) return;
     let inner = 0;
     const outer = requestAnimationFrame(() => {
       inner = requestAnimationFrame(() => fitCanvas(true));
@@ -174,7 +204,10 @@ export function EditorShell({ docId }: { docId: string }) {
           {desktop && !preview ? <ContextBar /> : null}
           <div className="relative flex min-h-0 flex-1 flex-col">
             <CanvasStage />
+            {!preview ? <RecoveryBanner /> : null}
             {!preview ? <ProposalBanner /> : null}
+            {!preview ? <ShortcutOverlay /> : null}
+            {!preview ? <CommandPalette /> : null}
           </div>
           {!desktop && !preview && !sheet ? <ContextBar compact /> : null}
           {showStrip ? <ArtboardStrip /> : null}
@@ -187,6 +220,8 @@ export function EditorShell({ docId }: { docId: string }) {
           ) : null}
         </div>
 
+        {desktop && !preview ? <StudioPanel /> : null}
+        {desktop && !preview ? <StudioRail /> : null}
         {dockInspector && !preview && !rightCollapsed ? (
           <Inspector tab={inspectTab} onTab={setInspectTab} />
         ) : null}
@@ -228,7 +263,45 @@ export function EditorShell({ docId }: { docId: string }) {
           fitCanvas(phone);
         }}
       />
+      <AdaptArtboardSheet open={adaptOpen} onClose={() => useEditor.getState().setAdaptOpen(false)} />
       <PublishSheet open={publishOpen} onClose={() => useEditor.getState().setPublishOpen(false)} />
+    </div>
+  );
+}
+
+function RecoveryBanner() {
+  const recovery = useEditor((s) => s.pendingRecovery);
+  if (!recovery) return null;
+  return (
+    <div
+      className="pointer-events-auto absolute inset-x-0 top-0 z-20 flex justify-center px-3 pt-3"
+      data-testid="recover-draft"
+    >
+      <div className="w-full max-w-xl rounded-lg border border-border bg-elevated/95 p-3 shadow-xl backdrop-blur-sm">
+        <p className="text-sm font-medium">發現未保存草稿</p>
+        <p className="mt-0.5 text-2xs leading-relaxed text-muted">
+          意外關閉前的內容還在。恢復不會覆蓋已命名版本，也可丟棄。
+        </p>
+        <p className="mt-1 font-mono text-micro text-subtle">{recovery.summary}</p>
+        <div className="mt-2 flex gap-1">
+          <button
+            type="button"
+            data-testid="recover-draft-restore"
+            className="flex h-11 flex-1 items-center justify-center rounded-md bg-accent px-2 text-2xs font-medium text-accent-fg"
+            onClick={() => void useEditor.getState().restoreDraft()}
+          >
+            恢復
+          </button>
+          <button
+            type="button"
+            data-testid="recover-draft-discard"
+            className="flex h-11 flex-1 items-center justify-center rounded-md bg-surface px-2 text-2xs font-medium text-fg hover:bg-panel"
+            onClick={() => void useEditor.getState().discardDraft()}
+          >
+            丟棄
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -334,6 +407,13 @@ function TopBar({
         </ChromeBtn>
       )}
       <ChromeBtn
+        label="快捷鍵"
+        testId="open-shortcuts"
+        onClick={() => useEditor.getState().setHelpOpen(true)}
+      >
+        <CircleHelp className="size-4" />
+      </ChromeBtn>
+      <ChromeBtn
         label="預覽"
         testId="preview-toggle"
         onClick={() => useEditor.getState().setPreview(true)}
@@ -358,28 +438,65 @@ function TopBar({
 }
 
 function ZoomCluster({ zoom, touch }: { zoom: number; touch?: boolean }) {
+  const [open, setOpen] = useState(false);
   const bump = (factor: number) => {
-    const st = useEditor.getState();
-    st.setView({ zoom: clamp(st.zoom * factor, 0.04, 16) });
+    const el = document.querySelector("[data-canvas-host]");
+    const r = el?.getBoundingClientRect();
+    if (!r || r.width < 8) return;
+    useEditor.getState().zoomBy(factor, r.width, r.height);
   };
   const hit = touch ? "size-11" : "size-8";
   return (
-    <div className="mr-1 flex items-center rounded-md bg-elevated px-0.5" data-testid="zoom-cluster">
-      <ChromeBtn label="縮小" className={hit} onClick={() => bump(0.9)}>
+    <div className="relative mr-1 flex items-center rounded-md bg-elevated px-0.5" data-testid="zoom-cluster">
+      <ChromeBtn label="縮小" className={hit} onClick={() => bump(1 / 1.12)}>
         <Minus className="size-3.5" />
       </ChromeBtn>
       <button
         type="button"
-        title="符合畫面"
+        title="縮放選單"
+        aria-label="縮放選單"
+        aria-expanded={open}
         data-testid="fit-view"
-        onClick={() => fitCanvas(false)}
+        onClick={() => setOpen((v) => !v)}
         className={cn("min-w-12 px-1 font-mono text-2xs tabular-nums text-muted hover:text-fg", touch ? "h-11" : "h-8")}
       >
         {Math.round(zoom * 100)}%
       </button>
-      <ChromeBtn label="放大" className={hit} onClick={() => bump(1.1)}>
+      <ChromeBtn label="放大" className={hit} onClick={() => bump(1.12)}>
         <Plus className="size-3.5" />
       </ChromeBtn>
+      {open ? (
+        <div
+          className="absolute top-full right-0 z-30 mt-1 w-36 rounded-md border border-border bg-elevated p-1 shadow-xl"
+          data-testid="zoom-menu"
+        >
+          {(
+            [
+              ["符合畫面", () => fitCanvas(false)],
+              ["縮放到選取", () => {
+                const el = document.querySelector("[data-canvas-host]");
+                const r = el?.getBoundingClientRect();
+                if (r) useEditor.getState().fitSelection(r.width, r.height);
+              }],
+              ["50%", () => bump(0.5 / Math.max(0.04, useEditor.getState().zoom))],
+              ["100%", () => bump(1 / Math.max(0.04, useEditor.getState().zoom))],
+              ["200%", () => bump(2 / Math.max(0.04, useEditor.getState().zoom))],
+            ] as const
+          ).map(([label, fn]) => (
+            <button
+              key={label}
+              type="button"
+              className="flex h-11 w-full items-center rounded-sm px-2 text-left text-xs text-muted hover:bg-surface hover:text-fg"
+              onClick={() => {
+                fn();
+                setOpen(false);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }

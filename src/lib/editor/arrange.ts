@@ -1,24 +1,27 @@
 import type { FolioDoc, VecObj } from "@/lib/documents/types";
-import { objWorldBounds, type Bounds } from "@/lib/editor/geometry";
+import { walkObjects } from "@/lib/commands/walk";
+import { objWorldBounds, scaleObj, type Bounds } from "@/lib/editor/geometry";
 
 export type AlignEdge = "left" | "right" | "top" | "bottom" | "hcenter" | "vcenter";
 
 export function selectedObjects(doc: FolioDoc, ids: string[]): VecObj[] {
   const set = new Set(ids);
   const out: VecObj[] = [];
-  for (const l of doc.layers) {
-    for (const o of l.objects) if (set.has(o.id)) out.push(o);
-  }
+  walkObjects(doc, (h) => {
+    if (set.has(h.obj.id)) out.push(h.obj);
+  });
   return out;
 }
 
 export function alignDeltas(objs: VecObj[], edge: AlignEdge, frame?: Bounds): Map<string, { x: number; y: number }> {
   const map = new Map<string, { x: number; y: number }>();
-  if (!objs.length) return map;
-  const bounds = objs.map((o) => ({ o, b: objWorldBounds(o) }));
+  const free = objs.filter((o) => !o.locked);
+  if (!free.length) return map;
+  const boundsAll = objs.map((o) => ({ o, b: objWorldBounds(o) }));
+  const bounds = free.map((o) => ({ o, b: objWorldBounds(o) }));
   const box = frame ?? (() => {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const { b } of bounds) {
+    for (const { b } of boundsAll) {
       minX = Math.min(minX, b.x);
       minY = Math.min(minY, b.y);
       maxX = Math.max(maxX, b.x + b.width);
@@ -42,8 +45,9 @@ export function alignDeltas(objs: VecObj[], edge: AlignEdge, frame?: Bounds): Ma
 
 export function distributeDeltas(objs: VecObj[], axis: "h" | "v"): Map<string, { x: number; y: number }> {
   const map = new Map<string, { x: number; y: number }>();
-  if (objs.length < 3) return map;
-  const items = objs.map((o) => ({ o, b: objWorldBounds(o) }));
+  const free = objs.filter((o) => !o.locked);
+  if (free.length < 3) return map;
+  const items = free.map((o) => ({ o, b: objWorldBounds(o) }));
   items.sort((a, b) => (axis === "h" ? a.b.x - b.b.x : a.b.y - b.b.y));
   const first = items[0]!;
   const last = items[items.length - 1]!;
@@ -63,4 +67,23 @@ export function distributeDeltas(objs: VecObj[], axis: "h" | "v"): Map<string, {
     }
   }
   return map;
+}
+
+export type MatchSizeAxis = "w" | "h" | "both";
+
+export function matchSizeObjects(objs: VecObj[], axis: MatchSizeAxis): VecObj[] {
+  const free = objs.filter((o) => !o.locked);
+  if (free.length < 2) return [];
+  const key = free[free.length - 1]!;
+  const kb = objWorldBounds(key);
+  const out: VecObj[] = [];
+  for (const o of free) {
+    if (o.id === key.id) continue;
+    const b = objWorldBounds(o);
+    const sx = axis === "h" ? 1 : kb.width / (b.width || 1);
+    const sy = axis === "w" ? 1 : kb.height / (b.height || 1);
+    if (Math.abs(sx - 1) < 1e-6 && Math.abs(sy - 1) < 1e-6) continue;
+    out.push(scaleObj(o, sx, sy, { x: b.x, y: b.y }));
+  }
+  return out;
 }

@@ -9,13 +9,15 @@ import {
   type ObjectPatch,
 } from "@/lib/commands/types";
 import { applyDesignCommand, applyObjectPatchExtras, applyUpdateToken } from "@/lib/commands/design-ops";
+import { applyAssetCommand, applyImagePatch } from "@/lib/commands/asset-ops";
 import { MAX_SNAPSHOT_CHARS } from "@/lib/commands/parse";
 import { deleteByIds, findObject, mapByIds, replaceObject, summarizeDoc, walkObjects } from "@/lib/commands/walk";
+import { applyAdaptSpec } from "@/lib/design/adapt";
 import { makeArtboard, migrateLegacyToArtboards, nextArtboardOrigin, rehomeObject, syncExtent } from "@/lib/documents/artboards";
 import { makeGroup, makeLayer, makeRect, makeText, nextName, noneFill, solid } from "@/lib/documents/factory";
 import type { ExternalSource, FolioDoc, GroupObj, Layer, Stroke, VecObj } from "@/lib/documents/types";
 import { objWorldBounds, scaleObj, translateObj, unionBounds } from "@/lib/editor/geometry";
-import { makeExternalSource, patchSource, viewportSize } from "@/lib/site/source";
+import { makeExternalSource, patchSource, uniquePalette, viewportSize } from "@/lib/site/source";
 import { hostnameOf, sanitizeSiteUrl, storedHref } from "@/lib/site/url";
 
 function fail(op: string, code: CommandErrorCode, message: string, before = ""): CommandApplyResult {
@@ -89,6 +91,10 @@ function applyPatch(obj: VecObj, patch: ObjectPatch): VecObj {
   if (patch.width != null && "width" in next) (next as { width: number }).width = Math.max(1, patch.width);
   if (patch.height != null && "height" in next) (next as { height: number }).height = Math.max(1, patch.height);
   if (patch.corner != null && next.type === "rect") next.corner = Math.max(0, patch.corner);
+  if (patch.corner != null && next.type === "image") next.corner = Math.max(0, patch.corner);
+  if (next.type === "image") {
+    return applyObjectPatchExtras(applyImagePatch(next, patch), patch);
+  }
   if (patch.x2 != null && next.type === "line") next.x2 = patch.x2;
   if (patch.y2 != null && next.type === "line") next.y2 = patch.y2;
   if (next.type === "text") {
@@ -100,6 +106,33 @@ function applyPatch(obj: VecObj, patch: ObjectPatch): VecObj {
     if (patch.bindKey !== undefined) next.bindKey = patch.bindKey || undefined;
     if (patch.letterSpacing != null) next.letterSpacing = patch.letterSpacing;
     if (patch.lineHeight != null) next.lineHeight = patch.lineHeight;
+    if (patch.paragraphSpacing != null) next.paragraphSpacing = Math.max(0, patch.paragraphSpacing);
+    if (patch.list === "none" || patch.list === "bullet" || patch.list === "number") next.list = patch.list === "none" ? undefined : patch.list;
+    if (patch.autoHeight != null) {
+      next.autoHeight = patch.autoHeight;
+      if (patch.autoHeight) next.height = undefined;
+    }
+    if (patch.height != null && patch.autoHeight !== true) {
+      next.height = Math.max(1, patch.height);
+      next.autoHeight = false;
+    }
+    if (patch.boxFill !== undefined) next.boxFill = patch.boxFill || undefined;
+    if (patch.fontTokenId !== undefined) next.fontTokenId = patch.fontTokenId || undefined;
+    if (patch.typeTokenId !== undefined) next.typeTokenId = patch.typeTokenId || undefined;
+    if (
+      patch.fontSize != null ||
+      patch.fontWeight != null ||
+      patch.lineHeight != null ||
+      patch.letterSpacing != null ||
+      patch.fontFamily != null ||
+      patch.align != null ||
+      patch.list != null ||
+      patch.paragraphSpacing != null
+    ) {
+      if (patch.typeTokenId === undefined) next.typeTokenId = undefined;
+      if (patch.styleId === undefined) next.styleId = undefined;
+    }
+    if (patch.fontFamily != null && patch.fontTokenId === undefined) next.fontTokenId = undefined;
   }
   return applyObjectPatchExtras(next, patch);
 }
@@ -198,6 +231,7 @@ function applyImportSite(doc: FolioDoc, cmd: Extract<FolioCommand, { op: "import
     notes: cmd.notes,
     snapshotImage: cmd.snapshotImage,
     frameStatus: cmd.frameStatus,
+    palette: uniquePalette([theme, ...(cmd.colors ?? [])]),
   });
   const board = {
     ...makeArtboard(nextName((base.artboards ?? []).map((a) => a.name), title), width, height, origin, background),
@@ -297,17 +331,21 @@ function applyImportSite(doc: FolioDoc, cmd: Extract<FolioCommand, { op: "import
     pixel.pixelsByBoard = { [board.id]: cmd.snapshotImage };
     layers = [...layers, pixel];
   }
-  const token = {
-    id: `theme-${board.id.slice(0, 8)}`,
-    name: `${title} 主色`,
-    kind: "color" as const,
-    value: theme,
-  };
+  const palette = uniquePalette([theme, ...(cmd.colors ?? [])]);
+  const existingColor = new Set((base.tokens ?? []).filter((t) => t.kind === "color").map((t) => t.value.toLowerCase()));
+  const extraTokens = palette
+    .filter((c) => !existingColor.has(c.toLowerCase()))
+    .map((c, i) => ({
+      id: `site-${board.id.slice(0, 8)}-${i}`,
+      name: i === 0 ? `${title} 主色` : `${title} ${c}`,
+      kind: "color" as const,
+      value: c,
+    }));
   const next: FolioDoc = {
     ...base,
     artboards: [...(base.artboards ?? []), board],
     layers,
-    tokens: [...(base.tokens ?? []), token],
+    tokens: [...(base.tokens ?? []), ...extraTokens],
     sources: [...(base.sources ?? []), source],
   };
   const modeLabel = mode === "live" ? "Live" : mode === "cooperative" ? "Cooperative" : "Snapshot";
@@ -424,6 +462,8 @@ function applyNested(doc: FolioDoc, commands: FolioCommand[], ctx: ApplyContext,
 export function applyCommand(doc: FolioDoc, cmd: FolioCommand, ctx: ApplyContext = {}): CommandApplyResult {
   const designed = applyDesignCommand(doc, cmd, ctx);
   if (designed) return designed;
+  const assets = applyAssetCommand(doc, cmd, ctx);
+  if (assets) return assets;
   const before = summarizeDoc(doc);
   switch (cmd.op) {
     case "addObject": {
@@ -576,6 +616,13 @@ export function applyCommand(doc: FolioDoc, cmd: FolioCommand, ctx: ApplyContext
         align: cmd.align,
         letterSpacing: cmd.letterSpacing,
         lineHeight: cmd.lineHeight,
+        autoHeight: cmd.autoHeight,
+        height: cmd.height,
+        paragraphSpacing: cmd.paragraphSpacing,
+        list: cmd.list,
+        boxFill: cmd.boxFill,
+        fontTokenId: cmd.fontTokenId,
+        typeTokenId: cmd.typeTokenId,
       };
       const next = mapLayers(doc, (l) =>
         l.kind === "vector"
@@ -655,9 +702,43 @@ export function applyCommand(doc: FolioDoc, cmd: FolioCommand, ctx: ApplyContext
         cmd.height,
         origin,
         cmd.background ?? "#f3f1ec",
+        { kind: cmd.kind, parentId: cmd.parentId },
       );
       const next: FolioDoc = { ...base, artboards: [...(base.artboards ?? []), board] };
       return ok(cmd.op, next, before, [board.id], { selectIds: [], result: { artboardId: board.id } });
+    }
+    case "resizeArtboard": {
+      const applied = applyAdaptSpec(doc, {
+        sourceId: cmd.id,
+        width: cmd.width,
+        height: cmd.height,
+        mode: cmd.mode,
+        placement: "in-place",
+        name: cmd.name,
+        kind: cmd.kind,
+      });
+      if ("error" in applied) return fail(cmd.op, "not_found", applied.error, before);
+      return ok(cmd.op, applied.doc, before, [applied.artboardId], {
+        selectIds: [],
+        result: { artboardId: applied.artboardId, mode: cmd.mode, placement: "in-place" },
+      });
+    }
+    case "adaptArtboard": {
+      const applied = applyAdaptSpec(doc, {
+        sourceId: cmd.sourceId,
+        width: cmd.width,
+        height: cmd.height,
+        mode: cmd.mode,
+        placement: cmd.placement ?? "copy",
+        name: cmd.name,
+        kind: cmd.kind,
+        background: cmd.background,
+      });
+      if ("error" in applied) return fail(cmd.op, "not_found", applied.error, before);
+      return ok(cmd.op, applied.doc, before, [applied.artboardId, cmd.sourceId], {
+        selectIds: [],
+        result: { artboardId: applied.artboardId, sourceId: cmd.sourceId, mode: cmd.mode },
+      });
     }
     case "importSite":
       return applyImportSite(doc, cmd);

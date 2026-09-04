@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createDoc, makeRect } from "@/lib/documents/factory";
-import { marqueeTooSmall, objectsInPolygon, objectsInRect, selectableOnArtboard, toolUsesMarquee } from "@/lib/editor/select";
+import { marqueeMode, marqueeTooSmall, objectsInPolygon, objectsInRect, selectableOnArtboard, toggleSelectIds, toolUsesMarquee } from "@/lib/editor/select";
 import { shapeDraft } from "@/lib/editor/draw";
 
 describe("select", () => {
@@ -74,5 +74,23 @@ describe("select", () => {
     assert.equal(d.kind, "marquee");
     const slice = shapeDraft("slice", { x: 0, y: 0 }, { x: 40, y: 20 }, false, false, 5, 0);
     assert.equal(slice.kind, "slice");
+  });
+
+  it("toggleSelectIds adds and removes", () => {
+    assert.deepEqual(toggleSelectIds(["a"], "b"), ["a", "b"]);
+    assert.deepEqual(toggleSelectIds(["a", "b"], "a"), ["b"]);
+  });
+
+  it("rightward marquee requires full containment, leftward intersects", () => {
+    const doc = createDoc({ name: "t", width: 400, height: 400, dpi: 72, unit: "px" });
+    doc.layers[0]!.objects = [
+      makeRect({ id: "in", x: 10, y: 10, width: 10, height: 10 }),
+      makeRect({ id: "edge", x: 25, y: 10, width: 20, height: 10 }),
+    ];
+    const rect = { x: 0, y: 0, width: 30, height: 30 };
+    assert.deepEqual(objectsInRect(doc, rect, "contain"), ["in"]);
+    assert.deepEqual(objectsInRect(doc, rect, "intersect"), ["in", "edge"]);
+    assert.equal(marqueeMode({ x: 0, y: 0 }, { x: 40, y: 10 }), "contain");
+    assert.equal(marqueeMode({ x: 40, y: 0 }, { x: 0, y: 10 }), "intersect");
   });
 });

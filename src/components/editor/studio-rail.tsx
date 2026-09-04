@@ -1,4 +1,4 @@
-import { History, Layers, Map, Palette, PenLine, Plug, Scaling, SwatchBook, ScanSearch } from "lucide-react";
+import { History, Images, Layers, Map, Palette, PenLine, Plug, Scaling, SwatchBook, ScanSearch } from "lucide-react";
 import type { StudioId } from "@/lib/documents/types";
 import { STUDIO_LABEL } from "@/lib/editor/catalog";
 import { useEditor } from "@/lib/editor/store";
@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 
 const ITEMS: { id: StudioId; icon: typeof Layers }[] = [
   { id: "layers", icon: Layers },
+  { id: "assets", icon: Images },
   { id: "color", icon: Palette },
   { id: "stroke", icon: PenLine },
   { id: "transform", icon: Scaling },
@@ -28,7 +29,7 @@ export function StudioRail() {
             type="button"
             data-testid={`studio-${it.id}`}
             aria-label={STUDIO_LABEL[it.id]}
-            onClick={() => useEditor.getState().setPinnedStudio(it.id)}
+            onClick={() => useEditor.getState().setPinnedStudio(pinned === it.id ? null : it.id)}
             className={cn(
               "flex size-11 items-center justify-center rounded-md",
               pinned === it.id ? "bg-elevated text-fg" : "text-muted hover:bg-elevated/70 hover:text-fg",

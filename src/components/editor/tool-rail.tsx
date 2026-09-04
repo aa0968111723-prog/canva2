@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ChevronLeft } from "lucide-react";
 import { ToolGlyph } from "@/components/editor/tool-icons";
 import { groupsFor, TOOL_LABEL } from "@/lib/editor/catalog";
+import { toolShortcutLabel } from "@/lib/editor/shortcuts";
 import { useEditor } from "@/lib/editor/store";
 import type { ToolId } from "@/lib/documents/types";
 import { cn } from "@/lib/utils";
@@ -29,13 +30,15 @@ export function ToolRail({ onPicked }: { onPicked?: () => void }) {
     <div className="flex h-full flex-col items-center gap-1 border-r border-hairline bg-surface py-2" data-testid="tool-rail">
       {groups.map((g) => {
         const active = g.tools.includes(tool) ? tool : g.tools[0]!;
+        const shortcut = toolShortcutLabel(active, persona);
+        const title = shortcut ? `${TOOL_LABEL[active]}（${shortcut}）` : TOOL_LABEL[active];
         return (
           <button
             key={g.id}
             type="button"
             data-testid={`tool-${active}`}
-            aria-label={TOOL_LABEL[active]}
-            title={TOOL_LABEL[active]}
+            aria-label={title}
+            title={title}
             onPointerDown={(e) => {
               e.stopPropagation();
               if (g.tools.length > 1) {
@@ -89,7 +92,10 @@ export function ToolRail({ onPicked }: { onPicked?: () => void }) {
               )}
             >
               <ToolGlyph id={id} className="size-3.5" />
-              {TOOL_LABEL[id]}
+              <span className="flex-1">{TOOL_LABEL[id]}</span>
+              {toolShortcutLabel(id, persona) ? (
+                <kbd className="font-mono text-micro text-subtle">{toolShortcutLabel(id, persona)}</kbd>
+              ) : null}
             </button>
           ))}
         </div>

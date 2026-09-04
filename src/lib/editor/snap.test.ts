@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createDoc, makeRect } from "@/lib/documents/factory";
 import { artboardSafeRect } from "@/lib/documents/artboards";
-import { constrain45, snapBounds, snapPoint } from "@/lib/editor/snap";
+import { constrain45, snapBounds, snapPoint, snapSpacing } from "@/lib/editor/snap";
 
 describe("snap", () => {
   it("snaps a point to an artboard edge", () => {
@@ -52,5 +52,14 @@ describe("snap", () => {
     const { bounds, guides } = snapBounds(doc, { x: 96, y: 90, width: 10, height: 10 }, 1, [], true);
     assert.ok(guides.some((g) => g.axis === "x" && g.at === 100));
     assert.equal(Math.round(bounds.x + bounds.width / 2), 100);
+  });
+
+  it("snaps equal spacing copied from a neighboring gap", () => {
+    const a = { x: 0, y: 0, width: 10, height: 10 };
+    const b = { x: 30, y: 0, width: 10, height: 10 };
+    const moving = { x: 52, y: 0, width: 10, height: 10 };
+    const { dx, guides } = snapSpacing(moving, [a, b], 8);
+    assert.equal(dx, 30 + 10 + 20 - 52);
+    assert.ok(guides.some((g) => g.kind === "space" && g.axis === "x"));
   });
 });

@@ -1,6 +1,8 @@
 import type { FolioDoc, VecObj } from "@/lib/documents/types";
 import { exportFrame } from "@/lib/documents/artboards";
+import { findAsset, filtersAreDefault, normalizeCrop, recolorSvg, svgDataUrl } from "@/lib/design/assets";
 import { objBounds, vertsFor } from "@/lib/editor/geometry";
+import { layoutTextObj } from "@/lib/editor/text-layout";
 
 export function svgEsc(s: string) {
   return s
@@ -68,7 +70,7 @@ function rotAttr(obj: VecObj, ox: number, oy: number) {
   return ` transform="rotate(${obj.rotation} ${b.x - ox + b.width / 2} ${b.y - oy + b.height / 2})"`;
 }
 
-function objToSvg(obj: VecObj, ox: number, oy: number, defs: string[]): string {
+function objToSvg(obj: VecObj, ox: number, oy: number, defs: string[], doc?: FolioDoc): string {
   if (!obj.visible || obj.type === "slice") return "";
   const paint = fillPaint(obj, defs);
   const sw = obj.stroke.width;
@@ -78,8 +80,38 @@ function objToSvg(obj: VecObj, ox: number, oy: number, defs: string[]): string {
   const sh = shadowFilter(obj, defs);
   const common = `fill="${paint.fill}" fill-opacity="${paint.fillOpacity}" stroke="${stroke}" stroke-width="${sw}" stroke-opacity="${so}"${sh}`;
   if (obj.type === "group") {
-    const inner = obj.children.map((c) => objToSvg(c, ox, oy, defs)).join("");
+    const inner = obj.children.map((c) => objToSvg(c, ox, oy, defs, doc)).join("");
     return `<g opacity="${obj.opacity}"${rot}>${inner}</g>`;
+  }
+  if (obj.type === "image") {
+    const asset = doc ? findAsset(doc, obj.assetId) : null;
+    if (!asset) return "";
+    const href =
+      (asset.kind === "svg" || asset.kind === "icon") && asset.original
+        ? svgDataUrl(obj.svgFills ? recolorSvg(asset.original, obj.svgFills) : asset.original)
+        : asset.preview;
+    const crop = normalizeCrop(obj.crop);
+    const dw = obj.width / (crop.width || 1);
+    const dh = obj.height / (crop.height || 1);
+    const ix = obj.x - crop.x * dw - ox;
+    const iy = obj.y - crop.y * dh - oy;
+    const clipId = `img-${obj.id}`;
+    const clip =
+      obj.mask === "circle"
+        ? `<circle cx="${obj.x - ox + obj.width / 2}" cy="${obj.y - oy + obj.height / 2}" r="${Math.min(obj.width, obj.height) / 2}"/>`
+        : `<rect x="${obj.x - ox}" y="${obj.y - oy}" width="${obj.width}" height="${obj.height}" rx="${obj.corner}"/>`;
+    defs.push(`<clipPath id="${clipId}">${clip}</clipPath>`);
+    let filterAttr = sh;
+    if (!filtersAreDefault(obj.filters)) {
+      const fid = `if-${obj.id}`;
+      const f = obj.filters!;
+      defs.push(
+        `<filter id="${fid}"><feColorMatrix type="matrix" values="${f.contrast} 0 0 0 ${0.5 * (1 - f.contrast) + (f.brightness - 1)} 0 ${f.contrast} 0 0 ${0.5 * (1 - f.contrast) + (f.brightness - 1)} 0 0 ${f.contrast} 0 ${0.5 * (1 - f.contrast) + (f.brightness - 1)} 0 0 0 1 0"/><feColorMatrix type="saturate" values="${f.saturate}"/>${f.blur ? `<feGaussianBlur stdDeviation="${f.blur}"/>` : ""}</filter>`,
+      );
+      filterAttr += ` filter="url(#${fid})"`;
+    }
+    const extra = sw > 0 ? ` stroke="${svgEsc(stroke)}" stroke-width="${sw}" stroke-opacity="${so}"` : "";
+    return `<image href="${svgEsc(href)}" x="${ix}" y="${iy}" width="${dw}" height="${dh}" preserveAspectRatio="none" opacity="${obj.opacity}" clip-path="url(#${clipId})"${filterAttr}${rot}${extra}/>`;
   }
   if (obj.type === "rect") {
     return `<rect x="${obj.x - ox}" y="${obj.y - oy}" width="${obj.width}" height="${obj.height}" rx="${obj.corner}" ${common}${rot}/>`;
@@ -88,12 +120,22 @@ function objToSvg(obj: VecObj, ox: number, oy: number, defs: string[]): string {
     return `<ellipse cx="${obj.x - ox + obj.width / 2}" cy="${obj.y - oy + obj.height / 2}" rx="${obj.width / 2}" ry="${obj.height / 2}" ${common}${rot}/>`;
   }
   if (obj.type === "text") {
-    const anchor = obj.align === "center" ? "middle" : obj.align === "right" ? "end" : "start";
-    const tx =
-      obj.align === "center" ? obj.x - ox + obj.width / 2 : obj.align === "right" ? obj.x - ox + obj.width : obj.x - ox;
-    const lines = obj.text.split("\n");
+    const layout = layoutTextObj(obj);
     const fill = obj.fill.kind === "solid" ? obj.fill.color : obj.fill.kind === "none" ? "none" : paint.fill;
-    return `<text x="${tx}" y="${obj.y - oy}" font-family="${svgEsc(obj.fontFamily)}" font-size="${obj.fontSize}" font-weight="${obj.fontWeight}" text-anchor="${anchor}" dominant-baseline="hanging" fill="${fill}" fill-opacity="${paint.fillOpacity}" letter-spacing="${obj.letterSpacing}"${rot}>${lines.map((ln, i) => `<tspan x="${tx}" dy="${i === 0 ? 0 : obj.fontSize * obj.lineHeight}">${svgEsc(ln)}</tspan>`).join("")}</text>`;
+    const strokeAttr =
+      obj.stroke.width > 0
+        ? ` stroke="${svgEsc(obj.stroke.color)}" stroke-width="${obj.stroke.width}" stroke-opacity="${obj.stroke.opacity}" paint-order="stroke"`
+        : "";
+    const tspans = layout.lines
+      .map((ln, i) => {
+        const x = obj.x - ox + ln.x;
+        const dy = i === 0 ? 0 : ln.y - (layout.lines[i - 1]?.y ?? 0);
+        const label = `${ln.mark}${ln.text}`;
+        const tx = ln.mark ? obj.x - ox : x;
+        return `<tspan x="${ln.mark ? tx : x}" dy="${i === 0 ? 0 : dy}">${svgEsc(label)}</tspan>`;
+      })
+      .join("");
+    return `<text x="${obj.x - ox}" y="${obj.y - oy}" font-family="${svgEsc(obj.fontFamily)}" font-size="${obj.fontSize}" font-weight="${obj.fontWeight}" text-anchor="start" dominant-baseline="hanging" fill="${fill}" fill-opacity="${paint.fillOpacity}" letter-spacing="${obj.letterSpacing}"${strokeAttr}${rot}>${tspans}</text>`;
   }
   if (obj.type === "path") {
     const d = obj.points.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x - ox} ${p.y - oy}`).join(" ") + (obj.closed ? " Z" : "");
@@ -124,7 +166,7 @@ export function artboardToSvg(doc: FolioDoc, artboardId?: string | null): string
     if (!layer.visible) continue;
     for (const obj of layer.objects) {
       if (frame.id !== "__page__" && obj.artboardId !== frame.id) continue;
-      const markup = objToSvg(obj, ox, oy, defs);
+      const markup = objToSvg(obj, ox, oy, defs, doc);
       if (markup) parts.push(markup);
     }
   }
@@ -142,7 +184,7 @@ export function artboardOverlaySvg(doc: FolioDoc, artboardId?: string | null): s
     if (!layer.visible || layer.kind === "pixel") continue;
     for (const obj of layer.objects) {
       if (frame.id !== "__page__" && obj.artboardId !== frame.id) continue;
-      const markup = objToSvg(obj, ox, oy, defs);
+      const markup = objToSvg(obj, ox, oy, defs, doc);
       if (markup) parts.push(markup);
     }
   }

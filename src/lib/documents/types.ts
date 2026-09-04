@@ -23,7 +23,7 @@ export type ToolId =
   | "crop"
   | "slice";
 
-export type StudioId = "layers" | "color" | "stroke" | "transform" | "navigator" | "history" | "system" | "audit" | "mcp";
+export type StudioId = "layers" | "color" | "stroke" | "transform" | "navigator" | "history" | "system" | "audit" | "mcp" | "assets";
 
 export type Fill =
   | { kind: "none" }
@@ -88,6 +88,7 @@ export type ExternalSource = {
   interactive: boolean;
   notes: string;
   snapshotImage?: string;
+  palette?: string[];
   frameStatus?: FrameStatus;
   coopStatus?: CoopStatus;
   coopNodes?: CoopNode[];
@@ -97,6 +98,9 @@ export type ExternalSource = {
   createdAt: number;
   updatedAt: number;
 };
+
+export type ArtboardKind = "phone" | "tablet" | "desktop" | "social" | "print" | "icon" | "custom";
+export type ArtboardAdaptMode = "fixed" | "scale" | "reflow" | "independent";
 
 export type Artboard = {
   id: string;
@@ -108,6 +112,8 @@ export type Artboard = {
   background: string;
   sourceUrl?: string;
   sourceId?: string;
+  kind?: ArtboardKind;
+  parentId?: string | null;
 };
 
 export type TokenKind = "color" | "font" | "spacing" | "radius" | "shadow" | "type";
@@ -118,6 +124,8 @@ export type DesignToken = {
   kind: TokenKind;
   value: string;
 };
+
+export type TextListKind = "none" | "bullet" | "number";
 
 export type TextStyle = {
   id: string;
@@ -130,18 +138,24 @@ export type TextStyle = {
   align?: "left" | "center" | "right";
   color?: string;
   fillTokenId?: string;
+  paragraphSpacing?: number;
+  list?: TextListKind;
 };
 
 export type ComponentVariant = {
   id: string;
   name: string;
   objects: VecObj[];
+  thumbnail?: string;
 };
 
 export type ComponentDef = {
   id: string;
   name: string;
   variants: ComponentVariant[];
+  thumbnail?: string;
+  description?: string;
+  updatedAt?: number;
 };
 
 export type DropShadow = {
@@ -176,6 +190,7 @@ type ObjBase = {
   styleId?: string;
   componentId?: string;
   variantId?: string;
+  componentRole?: "main" | "instance";
   constraints?: Constraints;
   shadow?: DropShadow | null;
 };
@@ -203,9 +218,53 @@ export type TextObj = ObjBase & {
   lineHeight: number;
   letterSpacing: number;
   bindKey?: string;
+  autoHeight?: boolean;
+  height?: number;
+  paragraphSpacing?: number;
+  list?: TextListKind;
+  boxFill?: Fill;
+  fontTokenId?: string;
+  typeTokenId?: string;
 };
+export type ImageCrop = { x: number; y: number; width: number; height: number };
+export type ImageMask = "none" | "rect" | "circle";
+export type ImageFilter = {
+  brightness: number;
+  contrast: number;
+  saturate: number;
+  blur: number;
+};
+export type AssetKind = "raster" | "svg" | "icon";
+export type AssetSourceKind = "upload" | "drop" | "paste" | "icon" | "cutout" | "library";
+
+export type FolioAsset = {
+  id: string;
+  name: string;
+  kind: AssetKind;
+  mime: string;
+  width: number;
+  height: number;
+  preview: string;
+  original?: string;
+  source: AssetSourceKind;
+  sourceLabel?: string;
+  favorite?: boolean;
+  createdAt: number;
+};
+
 export type SliceObj = ObjBase & { type: "slice"; width: number; height: number };
 export type GroupObj = ObjBase & { type: "group"; width: number; height: number; children: VecObj[] };
+export type ImageObj = ObjBase & {
+  type: "image";
+  width: number;
+  height: number;
+  assetId: string;
+  corner: number;
+  crop?: ImageCrop;
+  filters?: ImageFilter;
+  mask?: ImageMask;
+  svgFills?: Record<string, string>;
+};
 
 export type VecObj =
   | RectObj
@@ -215,7 +274,8 @@ export type VecObj =
   | PolygonObj
   | TextObj
   | SliceObj
-  | GroupObj;
+  | GroupObj
+  | ImageObj;
 
 export type Layer = {
   id: string;
@@ -243,6 +303,7 @@ export type FolioDoc = {
   styles?: TextStyle[];
   components?: ComponentDef[];
   sources?: ExternalSource[];
+  assets?: FolioAsset[];
   createdAt: number;
   updatedAt: number;
   openedAt: number;

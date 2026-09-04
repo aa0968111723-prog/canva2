@@ -21,6 +21,9 @@ export function ProposalBanner() {
             <p className="mt-0.5 text-2xs leading-relaxed text-muted">
               {proposal.summary || `將變更 ${proposal.affectedIds.length || proposal.commands.length} 處。確認後才寫入稿件。`}
             </p>
+            <p className="mt-1 font-mono text-micro text-subtle" data-testid="proposal-after">
+              套用後：{proposal.previewAfter}
+            </p>
           </div>
           <button
             type="button"

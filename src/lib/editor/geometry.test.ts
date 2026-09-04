@@ -4,6 +4,7 @@ import { makeRect, makeGroup } from "@/lib/documents/factory";
 import {
   applyBoundsResize,
   boundsIntersect,
+  flipMany,
   objBounds,
   objWorldBounds,
   resizeObj,
@@ -129,5 +130,16 @@ describe("geometry", () => {
   it("snapAngleDeg snaps to 15", () => {
     assert.equal(snapAngleDeg(22), 15);
     assert.equal(snapAngleDeg(23), 30);
+  });
+
+  it("flipMany mirrors a pair around the union center", () => {
+    const a = makeRect({ id: "a", x: 0, y: 0, width: 20, height: 10 });
+    const b = makeRect({ id: "b", x: 80, y: 0, width: 20, height: 10 });
+    const [left, right] = flipMany([a, b], "h");
+    assert.equal(left?.id, "a");
+    assert.ok(left && Math.abs(left.x - 80) < 0.01);
+    assert.ok(right && Math.abs(right.x - 0) < 0.01);
+    const [up] = flipMany([makeRect({ x: 10, y: 10, width: 20, height: 10, rotation: 30 })], "h");
+    assert.equal(up?.rotation, -30);
   });
 });

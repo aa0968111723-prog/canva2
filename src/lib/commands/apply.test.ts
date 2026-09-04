@@ -89,6 +89,34 @@ describe("applyCommand", () => {
     }
   });
 
+  it("updates list, paragraph spacing, and auto height through updateText", () => {
+    const start = docOf([makeText({ id: "t1", name: "標", x: 20, y: 20, text: "甲\n乙", width: 200 })]);
+    const next = applyCommand(start, {
+      op: "updateText",
+      id: "t1",
+      list: "bullet",
+      paragraphSpacing: 12,
+      autoHeight: false,
+      height: 40,
+    });
+    assert.equal(next.ok, true);
+    const t = findObject(next.doc!, "t1");
+    assert.ok(t && t.obj.type === "text");
+    if (t && t.obj.type === "text") {
+      assert.equal(t.obj.list, "bullet");
+      assert.equal(t.obj.paragraphSpacing, 12);
+      assert.equal(t.obj.autoHeight, false);
+      assert.equal(t.obj.height, 40);
+    }
+    const auto = applyCommand(next.doc!, { op: "updateText", id: "t1", autoHeight: true });
+    const restored = findObject(auto.doc!, "t1");
+    assert.ok(restored && restored.obj.type === "text");
+    if (restored && restored.obj.type === "text") {
+      assert.equal(restored.obj.autoHeight, true);
+      assert.equal(restored.obj.height, undefined);
+    }
+  });
+
   it("groups and ungroups", () => {
     const start = docOf([
       makeRect({ id: "a", name: "A", x: 0, y: 0, width: 40, height: 40 }),
@@ -280,5 +308,73 @@ describe("group child identity", () => {
     const grouped = applyCommand(start, { op: "groupObjects", ids: ["a", "b"] });
     const g = findObject(grouped.doc!, grouped.selectIds![0]!)!.obj as GroupObj;
     assert.deepEqual(g.children.map((c) => c.id).sort(), ["a", "b"]);
+  });
+});
+
+const TINY_PNG =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+describe("image assets", () => {
+  it("addImage works on a legacy document without assets", () => {
+    const start = docOf([]);
+    assert.equal(start.assets, undefined);
+    const added = applyCommand(start, {
+      op: "addImage",
+      asset: {
+        id: "as1",
+        name: "點",
+        kind: "raster",
+        mime: "image/png",
+        width: 1,
+        height: 1,
+        preview: TINY_PNG,
+        source: "upload",
+        createdAt: 1,
+      },
+    });
+    assert.equal(added.ok, true);
+    assert.equal(added.doc?.assets?.length, 1);
+    const obj = added.doc!.layers[0]!.objects.find((o) => o.type === "image");
+    assert.ok(obj);
+    assert.equal(obj?.type, "image");
+    if (obj?.type === "image") {
+      assert.equal(obj.assetId, "as1");
+      assert.ok(Math.abs(obj.width / obj.height - 1) < 0.01);
+    }
+  });
+
+  it("replaceImage keeps rotation and resets crop", () => {
+    const start = docOf([]);
+    const first = applyCommand(start, {
+      op: "addImage",
+      asset: { id: "as1", name: "a", kind: "raster", mime: "image/png", width: 100, height: 50, preview: TINY_PNG, source: "upload", createdAt: 1 },
+    });
+    const img = first.doc!.layers[0]!.objects.find((o) => o.type === "image")!;
+    const rotated = applyCommand(first.doc!, { op: "updateObject", id: img.id, patch: { rotation: 15, crop: { x: 0.1, y: 0.1, width: 0.5, height: 0.5 } } });
+    const replaced = applyCommand(rotated.doc!, {
+      op: "replaceImage",
+      id: img.id,
+      asset: { id: "as2", name: "b", kind: "raster", mime: "image/png", width: 50, height: 100, preview: TINY_PNG, source: "upload", createdAt: 2 },
+    });
+    const next = findObject(replaced.doc!, img.id)!.obj;
+    assert.equal(next.type, "image");
+    if (next.type === "image") {
+      assert.equal(next.rotation, 15);
+      assert.equal(next.assetId, "as2");
+      assert.equal(next.crop, undefined);
+      assert.ok(Math.abs(next.width / next.height - 0.5) < 0.05);
+    }
+  });
+
+  it("deleteAsset strips canvas objects", () => {
+    const start = docOf([]);
+    const added = applyCommand(start, {
+      op: "addImage",
+      asset: { id: "as1", name: "a", kind: "raster", mime: "image/png", width: 10, height: 10, preview: TINY_PNG, source: "upload", createdAt: 1 },
+    });
+    const gone = applyCommand(added.doc!, { op: "deleteAsset", id: "as1" });
+    assert.equal(gone.ok, true);
+    assert.equal(gone.doc?.assets?.length, 0);
+    assert.equal(gone.doc?.layers[0]!.objects.some((o) => o.type === "image"), false);
   });
 });

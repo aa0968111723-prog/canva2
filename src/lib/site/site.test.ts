@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { applyCommand } from "../commands/apply.ts";
 import { parseCommand } from "../commands/parse.ts";
-import { classifyFrameHeaders, parseFrameAncestors } from "./frame.ts";
-import { makeExternalSource, sourceOfArtboard } from "./source.ts";
+import { classifyFrameHeaders, frameFlagsFromSiteUrl, parseFrameAncestors } from "./frame.ts";
+import { makeExternalSource, sourceOfArtboard, uniquePalette } from "./source.ts";
 import { isSensitiveQueryKey, publicHttpUrl, sanitizeSiteUrl } from "./url.ts";
+import { sampleRgba } from "../editor/pixel-bank.ts";
 import { makeLayer, makeRect, solid } from "../documents/factory.ts";
 import type { FolioDoc, VecObj } from "../documents/types.ts";
 
@@ -121,6 +122,23 @@ describe("classifyFrameHeaders", () => {
   it("parses ancestors", () => {
     assert.deepEqual(parseFrameAncestors("frame-ancestors 'self' https://folio.example"), ["'self'", "https://folio.example"]);
   });
+  it("maps mock-site query flags", () => {
+    const deny = frameFlagsFromSiteUrl(new URL("http://127.0.0.1:8080/mock-site?embed=deny"));
+    assert.equal(deny.xFrameOptions, "DENY");
+    const csp = frameFlagsFromSiteUrl(new URL("http://127.0.0.1:8080/mock-site?csp=none"));
+    assert.equal(csp.csp, "frame-ancestors 'none'");
+    const off = frameFlagsFromSiteUrl(new URL("http://127.0.0.1:8080/mock-site?offline=1"));
+    assert.equal(off.offline, true);
+    assert.equal(off.httpStatus, 503);
+    const wait = frameFlagsFromSiteUrl(new URL("http://127.0.0.1:8080/mock-site?timeout=1"));
+    assert.equal(wait.timedOut, true);
+  });
+});
+
+describe("uniquePalette", () => {
+  it("normalizes and dedupes hex", () => {
+    assert.deepEqual(uniquePalette(["#1b3", "#11bb33", "nope", "#1B3"]), ["#11bb33"]);
+  });
 });
 
 describe("importSite modes", () => {
@@ -157,6 +175,41 @@ describe("importSite modes", () => {
     assert.equal(sourceOfArtboard(result.doc!, board!)?.mode, "live");
     const newTexts = result.doc?.layers.flatMap((l) => l.objects).filter((o) => o.artboardId === board?.id);
     assert.equal(newTexts?.length ?? 0, 0);
+  });
+  it("live import still stores a palette as tokens", () => {
+    const start = docOf();
+    const beforeIds = new Set(start.layers.flatMap((l) => l.objects.map((o) => o.id)));
+    const result = applyCommand(start, {
+      op: "importSite",
+      url: "https://example.com/live",
+      mode: "live",
+      title: "青田",
+      reconstruct: false,
+      themeColor: "#1b3a2f",
+      colors: ["#1b3a2f", "#c4a574"],
+    });
+    assert.equal(result.ok, true);
+    const src = result.doc?.sources?.[0];
+    assert.deepEqual(src?.palette, ["#1b3a2f", "#c4a574"]);
+    assert.ok(result.doc?.tokens?.some((t) => t.value === "#1b3a2f"));
+    assert.ok(result.doc?.tokens?.some((t) => t.value === "#c4a574"));
+    const added = result.doc?.layers.flatMap((l) => l.objects).filter((o) => !beforeIds.has(o.id) && o.artboardId === result.doc?.artboards?.find((b) => b.sourceId === src?.id)?.id);
+    assert.equal(added?.length ?? 0, 0);
+  });
+  it("does not mutate existing objects when importing a site", () => {
+    const start = docOf();
+    const before = start.layers[0]!.objects[0]!;
+    const result = applyCommand(start, {
+      op: "importSite",
+      url: "https://example.com/keep",
+      mode: "live",
+      title: "Keep",
+      reconstruct: false,
+    });
+    assert.equal(result.ok, true);
+    const still = result.doc!.layers[0]!.objects.find((o) => o.id === before.id);
+    assert.equal(still?.x, before.x);
+    assert.equal(still?.name, before.name);
   });
   it("cooperative starts waiting for handshake", () => {
     const result = applyCommand(docOf(), {
@@ -257,5 +310,14 @@ describe("importSite modes", () => {
     assert.equal(s.interactive, true);
     const live = makeExternalSource({ mode: "live", name: "A", url: "https://example.com" });
     assert.equal(live.interactive, false);
+  });
+});
+
+describe("snapshot color sample", () => {
+  it("reads opaque pixels and skips empty ones", () => {
+    const data = [27, 58, 47, 255, 0, 0, 0, 0];
+    assert.equal(sampleRgba(data, 2, 1, 0, 0), "#1b3a2f");
+    assert.equal(sampleRgba(data, 2, 1, 1, 0), null);
+    assert.equal(sampleRgba(data, 2, 1, 9, 0), null);
   });
 });

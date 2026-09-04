@@ -7,7 +7,8 @@ import { CONSTRAINT_H, CONSTRAINT_V } from "@/lib/design/constraints";
 import { parseTypeValue } from "@/lib/design/color";
 import { selectedObjects } from "@/lib/editor/arrange";
 import { useEditor } from "@/lib/editor/store";
-import type { Constraints, DesignToken, TokenKind } from "@/lib/documents/types";
+import { componentImpact, isComponentInstance, isMainInstance } from "@/lib/design/components";
+import type { ComponentDef, Constraints, DesignToken, TokenKind, VecObj } from "@/lib/documents/types";
 import { cn } from "@/lib/utils";
 
 export function DesignSystemPanel() {
@@ -262,43 +263,226 @@ function StyleSection() {
 
 function ComponentSection() {
   const comps = useEditor((s) => s.doc?.components) ?? [];
+  const doc = useEditor((s) => s.doc);
   const ids = useEditor((s) => s.selectedIds);
   return (
-    <section>
+    <section data-testid="component-section">
       <Head>元件</Head>
       {comps.length ? (
         <ul className="flex flex-col gap-2">
           {comps.map((c) => (
-            <li key={c.id} className="rounded-md border border-hairline p-2">
-              <div className="flex items-center justify-between gap-2">
-                <p className="truncate text-xs font-medium">{c.name}</p>
-                <Mini onClick={() => useEditor.getState().dispatch({ op: "instantiateComponent", componentId: c.id }, "canvas")}>
-                  插入實例
-                </Mini>
-              </div>
-              <div className="mt-1 flex flex-wrap gap-1">
-                {c.variants.map((v) => (
-                  <Chip
-                    key={v.id}
-                    onClick={() => {
-                      if (ids.length) {
-                        useEditor.getState().dispatch({ op: "setVariant", ids, variantId: v.id }, "canvas");
-                      } else {
-                        useEditor.getState().dispatch({ op: "instantiateComponent", componentId: c.id, variantId: v.id }, "canvas");
-                      }
-                    }}
-                  >
-                    {v.name}
-                  </Chip>
-                ))}
-              </div>
-            </li>
+            <ComponentCard key={c.id} def={c} selectedIds={ids} />
           ))}
         </ul>
       ) : (
-        <p className="text-sm text-muted">選取物件後可建立可重用元件。</p>
+        <p className="text-sm text-muted">選取按鈕、卡片或群組後可存成可重用元件。</p>
       )}
+      {doc && ids.length ? <CreateFromSelection ids={ids} selected={selectedObjects(doc, ids)[0] ?? null} comps={comps} /> : null}
     </section>
+  );
+}
+
+function ComponentCard({ def, selectedIds }: { def: ComponentDef; selectedIds: string[] }) {
+  const doc = useEditor((s) => s.doc);
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState(def.name);
+  const impact = doc ? componentImpact(doc, def.id) : { instances: [], mains: [], copies: [], count: 0 };
+  const thumb = def.thumbnail || def.variants[0]?.thumbnail;
+  const selected = doc && selectedIds[0] ? selectedObjects(doc, selectedIds)[0] : null;
+  const selectedIsThis = isComponentInstance(selected) && selected.componentId === def.id;
+  return (
+    <li className="rounded-md border border-hairline p-2" data-testid={`component-card-${def.id}`}>
+      <div className="flex items-center gap-2">
+        {thumb ? (
+          <img src={thumb} alt="" className="size-11 shrink-0 rounded-sm border border-border bg-surface object-cover" />
+        ) : (
+          <span className="flex size-11 shrink-0 items-center justify-center rounded-sm border border-border bg-surface font-mono text-micro text-subtle">元件</span>
+        )}
+        <div className="min-w-0 flex-1">
+          <input
+            aria-label="元件名稱"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            onBlur={() => {
+              const next = name.trim();
+              if (next && next !== def.name) useEditor.getState().dispatch({ op: "updateComponent", componentId: def.id, name: next }, "canvas");
+              else setName(def.name);
+            }}
+            className="h-8 w-full rounded-sm bg-transparent px-1 text-xs font-medium text-fg outline-none"
+          />
+          <p className="px-1 font-mono text-micro text-subtle">
+            {def.variants.length} 變體 · {impact.count} 實例
+            {impact.mains.length ? " · 含主元件" : ""}
+          </p>
+        </div>
+      </div>
+      <div className="mt-2 flex flex-wrap gap-1">
+        {def.variants.map((v) => (
+          <Chip
+            key={v.id}
+            on={selectedIsThis && selected.variantId === v.id}
+            onClick={() => {
+              if (selectedIsThis) {
+                useEditor.getState().dispatch({ op: "setVariant", ids: selectedIds, variantId: v.id }, "canvas");
+              } else {
+                useEditor.getState().dispatch({ op: "instantiateComponent", componentId: def.id, variantId: v.id }, "canvas");
+              }
+            }}
+          >
+            {v.name}
+          </Chip>
+        ))}
+      </div>
+      <div className="mt-2 flex flex-wrap gap-1">
+        <Mini onClick={() => useEditor.getState().dispatch({ op: "instantiateComponent", componentId: def.id }, "canvas")}>
+          插入實例
+        </Mini>
+        <Mini onClick={() => setOpen((v) => !v)}>{open ? "收合" : "詳情"}</Mini>
+      </div>
+      {open ? (
+        <div className="mt-2 flex flex-col gap-1 border-t border-hairline pt-2">
+          {impact.instances.length ? (
+            <ul className="max-h-28 overflow-y-auto">
+              {impact.instances.map((inst) => (
+                <li key={inst.id}>
+                  <button
+                    type="button"
+                    className="flex h-9 w-full items-center justify-between rounded-sm px-1 text-left text-2xs hover:bg-elevated"
+                    onClick={() => useEditor.getState().select([inst.id])}
+                  >
+                    <span className="truncate">{inst.name}</span>
+                    <span className="font-mono text-micro text-subtle">{inst.componentRole === "main" ? "主" : "實例"}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-2xs text-muted">畫布上還沒有實例。</p>
+          )}
+          {impact.count ? (
+            <Mini
+              onClick={() => {
+                const r = useEditor.getState().dispatch({ op: "updateComponent", componentId: def.id, sync: true }, "canvas");
+                if (r.ok) toast.success(`已同步 ${impact.count} 個實例`);
+                else toast.error(r.error?.message ?? "無法同步");
+              }}
+            >
+              同步 {impact.count} 個實例
+            </Mini>
+          ) : null}
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
+function CreateFromSelection({ ids, selected, comps }: { ids: string[]; selected: VecObj | null; comps: ComponentDef[] }) {
+  const [name, setName] = useState("");
+  const instance = isComponentInstance(selected) ? selected : null;
+  return (
+    <div className="mt-3 flex flex-col gap-1" data-testid="component-from-selection">
+      {instance ? <InstanceActions obj={instance} ids={ids} compact /> : null}
+      {!instance ? (
+        <>
+          <input
+            aria-label="新元件名稱"
+            placeholder="元件名稱，例如按鈕"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className="h-11 rounded-md border border-border bg-elevated px-2 text-xs text-fg outline-none"
+          />
+          <Mini
+            onClick={() => {
+              const r = useEditor.getState().dispatch({ op: "createComponent", ids, name: name.trim() || undefined }, "canvas");
+              if (!r.ok) toast.error(r.error?.message ?? "無法建立元件");
+              else toast.success("已建立主元件，可再插入實例");
+              setName("");
+            }}
+          >
+            從選取建立元件
+          </Mini>
+        </>
+      ) : null}
+      {comps.length && !instance ? (
+        <div className="flex flex-col gap-1">
+          {comps.map((c) => (
+            <Mini
+              key={c.id}
+              onClick={() => {
+                const r = useEditor.getState().dispatch({ op: "addVariant", componentId: c.id, ids }, "canvas");
+                if (!r.ok) toast.error(r.error?.message ?? "無法新增變體");
+                else toast.success(`已加入「${c.name}」變體`);
+              }}
+            >
+              新增為「{c.name}」變體
+            </Mini>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function InstanceActions({ obj, ids, compact }: { obj: Extract<VecObj, { type: "group" }>; ids: string[]; compact?: boolean }) {
+  const doc = useEditor((s) => s.doc);
+  const def = doc?.components?.find((c) => c.id === obj.componentId);
+  if (!def) return null;
+  const impact = doc ? componentImpact(doc, def.id) : { instances: [], mains: [], copies: [], count: 0 };
+  const main = isMainInstance(obj);
+  return (
+    <div className="flex flex-col gap-1" data-testid="instance-actions">
+      <p className="text-2xs text-muted">
+        {main ? "主元件" : "元件實例"} · {def.name}
+        {obj.variantId ? ` / ${def.variants.find((v) => v.id === obj.variantId)?.name ?? obj.variantId}` : ""}
+      </p>
+      <div className="flex flex-wrap gap-1">
+        {def.variants.map((v) => (
+          <Chip
+            key={v.id}
+            on={obj.variantId === v.id}
+            onClick={() => useEditor.getState().dispatch({ op: "setVariant", ids, variantId: v.id }, "canvas")}
+          >
+            {v.name}
+          </Chip>
+        ))}
+      </div>
+      <Mini
+        onClick={() => {
+          const r = useEditor.getState().dispatch(
+            { op: "updateComponent", componentId: def.id, instanceId: obj.id, variantId: obj.variantId, sync: false },
+            "canvas",
+          );
+          if (!r.ok) toast.error(r.error?.message ?? "無法寫回");
+          else toast.success("已寫回主元件，其他實例尚未同步");
+        }}
+      >
+        {main ? "更新主元件定義" : "把此實例寫回主元件"}
+      </Mini>
+      <Mini
+        onClick={() => {
+          const r = useEditor.getState().dispatch(
+            { op: "updateComponent", componentId: def.id, instanceId: obj.id, variantId: obj.variantId, sync: true },
+            "canvas",
+          );
+          if (!r.ok) toast.error(r.error?.message ?? "無法同步");
+          else toast.success(`已同步 ${impact.count} 個實例`);
+        }}
+      >
+        寫回並同步 {impact.count} 個實例
+      </Mini>
+      <Mini
+        onClick={() => {
+          const r = useEditor.getState().dispatch({ op: "detachInstance", ids }, "canvas");
+          if (!r.ok) toast.error(r.error?.message ?? "無法解除");
+          else toast.success("已解除連結，可獨立編輯");
+        }}
+      >
+        解除連結
+      </Mini>
+      {compact ? null : (
+        <p className="text-micro leading-relaxed text-subtle">代理同步實例前會先出現預覽，需你核准才會改到全部實例。</p>
+      )}
+    </div>
   );
 }
 
@@ -367,46 +551,19 @@ function FromSelection() {
   const ids = useEditor((s) => s.selectedIds);
   if (!doc || !ids.length) return null;
   const obj = selectedObjects(doc, ids)[0];
-  const comps = doc.components ?? [];
+  if (obj?.type !== "text") return null;
   return (
     <section>
       <Head>從選取</Head>
-      <div className="flex flex-col gap-1">
-        {obj?.type === "text" ? (
-          <Mini
-            onClick={() => {
-              const r = useEditor.getState().dispatch({ op: "createStyle", objectId: obj.id }, "canvas");
-              if (!r.ok) toast.error(r.error?.message ?? "無法建立樣式");
-              else toast.success("已建立文字樣式");
-            }}
-          >
-            建立文字樣式
-          </Mini>
-        ) : null}
-        <Mini
-          onClick={() => {
-            const r = useEditor.getState().dispatch({ op: "createComponent", ids }, "canvas");
-            if (!r.ok) toast.error(r.error?.message ?? "無法建立元件");
-            else toast.success("已建立元件實例");
-          }}
-        >
-          建立元件
-        </Mini>
-        {comps.length && ids.length ? (
-          <div className="flex flex-col gap-1">
-            {comps.map((c) => (
-              <Mini
-                key={c.id}
-                onClick={() => {
-                  useEditor.getState().dispatch({ op: "addVariant", componentId: c.id, ids }, "canvas");
-                }}
-              >
-                新增為「{c.name}」變體
-              </Mini>
-            ))}
-          </div>
-        ) : null}
-      </div>
+      <Mini
+        onClick={() => {
+          const r = useEditor.getState().dispatch({ op: "createStyle", objectId: obj.id }, "canvas");
+          if (!r.ok) toast.error(r.error?.message ?? "無法建立樣式");
+          else toast.success("已建立文字樣式");
+        }}
+      >
+        建立文字樣式
+      </Mini>
     </section>
   );
 }

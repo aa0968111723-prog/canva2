@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createDoc, makeGroup, makePolygon, makeRect, makeText } from "@/lib/documents/factory";
+import { createDoc, makeGroup, makeImage, makePolygon, makeRect, makeText } from "@/lib/documents/factory";
 import { artboardToSvg } from "@/lib/editor/svg";
 
 describe("svg export", () => {
@@ -29,5 +29,18 @@ describe("svg export", () => {
     doc.layers[0]!.objects = [t];
     const svg = artboardToSvg(doc, doc.artboards?.[0]?.id);
     assert.match(svg, /dominant-baseline="hanging"/);
+  });
+
+  it("exports images as href with clip", () => {
+    const doc = createDoc({ name: "t", width: 200, height: 200, dpi: 72, unit: "px" });
+    const png =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    doc.assets = [
+      { id: "as1", name: "點", kind: "raster", mime: "image/png", width: 1, height: 1, preview: png, source: "upload", createdAt: 1 },
+    ];
+    doc.layers[0]!.objects = [makeImage({ id: "im", x: 4, y: 6, width: 20, height: 10, assetId: "as1", artboardId: doc.artboards?.[0]?.id })];
+    const svg = artboardToSvg(doc, doc.artboards?.[0]?.id);
+    assert.match(svg, /<image /);
+    assert.match(svg, /clipPath/);
   });
 });

@@ -1,6 +1,6 @@
 import { COMMAND_ALIASES, COMMAND_OPS, type CommandError, type FolioCommand, type ImportSiteCommand } from "@/lib/commands/types";
 import { TOKEN_KINDS } from "@/lib/design/tokens";
-import type { TokenKind } from "@/lib/documents/types";
+import type { ArtboardAdaptMode, ArtboardKind, TokenKind } from "@/lib/documents/types";
 
 export const MAX_TEXT_CHARS = 20_000;
 export const MAX_SNAPSHOT_CHARS = 1_200_000;
@@ -72,6 +72,23 @@ function tokenKindOf(v: unknown): TokenKind {
   throw new Error("token.kind 必須是 color、font、type、spacing、radius 或 shadow");
 }
 
+const ARTBOARD_KINDS: ArtboardKind[] = ["phone", "tablet", "desktop", "social", "print", "icon", "custom"];
+const ADAPT_MODES: ArtboardAdaptMode[] = ["fixed", "scale", "reflow", "independent"];
+
+function artboardKindOf(v: unknown): ArtboardKind | undefined {
+  if (v == null) return undefined;
+  if (typeof v === "string" && (ARTBOARD_KINDS as string[]).includes(v)) return v as ArtboardKind;
+  throw new Error("kind 必須是 phone、tablet、desktop、social、print、icon 或 custom");
+}
+
+function adaptModeOf(v: unknown, allowIndependent: boolean): ArtboardAdaptMode {
+  const raw = typeof v === "string" ? v : "reflow";
+  const aliased = raw === "pin" ? "fixed" : raw === "proportional" ? "scale" : raw === "layout" ? "reflow" : raw === "copy" ? "independent" : raw;
+  if (!(ADAPT_MODES as string[]).includes(aliased)) throw new Error("mode 必須是 fixed、scale、reflow 或 independent");
+  if (!allowIndependent && aliased === "independent") throw new Error("就地調整不能用 independent，請用 adaptArtboard");
+  return aliased as ArtboardAdaptMode;
+}
+
 function build(op: FolioCommand["op"], raw: Record<string, unknown>): FolioCommand {
   switch (op) {
     case "addObject": {
@@ -141,6 +158,12 @@ function build(op: FolioCommand["op"], raw: Record<string, unknown>): FolioComma
         align: raw.align === "left" || raw.align === "center" || raw.align === "right" ? raw.align : undefined,
         letterSpacing: raw.letterSpacing == null ? undefined : (num(raw.letterSpacing) ?? undefined),
         lineHeight: raw.lineHeight == null ? undefined : (num(raw.lineHeight) ?? undefined),
+        autoHeight: typeof raw.autoHeight === "boolean" ? raw.autoHeight : undefined,
+        height: raw.height == null ? undefined : (num(raw.height) ?? undefined),
+        paragraphSpacing: raw.paragraphSpacing == null ? undefined : (num(raw.paragraphSpacing) ?? undefined),
+        list: raw.list === "none" || raw.list === "bullet" || raw.list === "number" ? raw.list : undefined,
+        fontTokenId: raw.fontTokenId === null || typeof raw.fontTokenId === "string" ? (raw.fontTokenId as string | null) : undefined,
+        typeTokenId: raw.typeTokenId === null || typeof raw.typeTokenId === "string" ? (raw.typeTokenId as string | null) : undefined,
       };
     }
     case "updateColor": {
@@ -250,6 +273,22 @@ function build(op: FolioCommand["op"], raw: Record<string, unknown>): FolioComma
       if (typeof raw.variantId !== "string" || !raw.variantId) throw new Error("缺少 variantId");
       return { op, ids: needIds(raw), variantId: raw.variantId };
     }
+    case "updateComponent": {
+      if (typeof raw.componentId !== "string" || !raw.componentId) throw new Error("缺少 componentId");
+      return {
+        op,
+        componentId: raw.componentId,
+        name: typeof raw.name === "string" ? raw.name : undefined,
+        description: typeof raw.description === "string" ? raw.description : undefined,
+        thumbnail: typeof raw.thumbnail === "string" ? raw.thumbnail : undefined,
+        variantId: typeof raw.variantId === "string" ? raw.variantId : undefined,
+        variantName: typeof raw.variantName === "string" ? raw.variantName : undefined,
+        instanceId: typeof raw.instanceId === "string" ? raw.instanceId : undefined,
+        sync: raw.sync === true ? true : raw.sync === false ? false : undefined,
+      };
+    }
+    case "detachInstance":
+      return { op, ids: needIds(raw) };
     case "insertTemplate": {
       const template = raw.template;
       if (
@@ -308,7 +347,96 @@ function build(op: FolioCommand["op"], raw: Record<string, unknown>): FolioComma
         background: typeof raw.background === "string" ? raw.background : undefined,
         x: raw.x == null ? undefined : (num(raw.x) ?? undefined),
         y: raw.y == null ? undefined : (num(raw.y) ?? undefined),
+        kind: artboardKindOf(raw.kind),
+        parentId: raw.parentId === null ? null : typeof raw.parentId === "string" ? raw.parentId : undefined,
       };
+    }
+    case "resizeArtboard": {
+      if (typeof raw.id !== "string" || !raw.id) throw new Error("缺少 id");
+      const width = num(raw.width);
+      const height = num(raw.height);
+      if (width == null || height == null || width < 8 || height < 8) throw new Error("width / height 太小");
+      const mode = adaptModeOf(raw.mode, false);
+      return {
+        op,
+        id: raw.id,
+        width,
+        height,
+        mode: mode as Exclude<ArtboardAdaptMode, "independent">,
+        name: typeof raw.name === "string" ? raw.name : undefined,
+        kind: artboardKindOf(raw.kind),
+      };
+    }
+    case "adaptArtboard": {
+      const sourceId = typeof raw.sourceId === "string" && raw.sourceId ? raw.sourceId : typeof raw.id === "string" ? raw.id : "";
+      if (!sourceId) throw new Error("缺少 sourceId");
+      const width = num(raw.width);
+      const height = num(raw.height);
+      if (width == null || height == null || width < 8 || height < 8) throw new Error("width / height 太小");
+      const mode = adaptModeOf(raw.mode, true);
+      const placement = raw.placement === "in-place" || raw.placement === "copy" ? raw.placement : undefined;
+      return {
+        op,
+        sourceId,
+        width,
+        height,
+        mode,
+        placement,
+        name: typeof raw.name === "string" ? raw.name : undefined,
+        kind: artboardKindOf(raw.kind),
+        background: typeof raw.background === "string" ? raw.background : undefined,
+      };
+    }
+    case "addImage": {
+      const asset = isRecord(raw.asset) ? raw.asset : isRecord(raw) && typeof raw.preview === "string" ? raw : null;
+      if (!asset) throw new Error("缺少 asset");
+      return {
+        op,
+        asset,
+        x: raw.x == null ? undefined : (num(raw.x) ?? undefined),
+        y: raw.y == null ? undefined : (num(raw.y) ?? undefined),
+        width: raw.width == null ? undefined : (num(raw.width) ?? undefined),
+        height: raw.height == null ? undefined : (num(raw.height) ?? undefined),
+        name: typeof raw.name === "string" ? raw.name : undefined,
+        layerId: typeof raw.layerId === "string" ? raw.layerId : undefined,
+        artboardId: raw.artboardId === null || typeof raw.artboardId === "string" ? (raw.artboardId as string | null) : undefined,
+      };
+    }
+    case "replaceImage": {
+      if (typeof raw.id !== "string" || !raw.id) throw new Error("缺少 id");
+      if (!isRecord(raw.asset)) throw new Error("缺少 asset");
+      return { op, id: raw.id, asset: raw.asset };
+    }
+    case "updateAsset": {
+      if (typeof raw.id !== "string" || !raw.id) throw new Error("缺少 id");
+      const p = isRecord(raw.patch) ? raw.patch : raw;
+      return {
+        op,
+        id: raw.id,
+        patch: {
+          name: typeof p.name === "string" ? p.name : undefined,
+          favorite: typeof p.favorite === "boolean" ? p.favorite : undefined,
+          preview: typeof p.preview === "string" ? p.preview : undefined,
+          original: p.original === null ? null : typeof p.original === "string" ? p.original : undefined,
+          width: p.width == null ? undefined : (num(p.width) ?? undefined),
+          height: p.height == null ? undefined : (num(p.height) ?? undefined),
+          source:
+            p.source === "upload" ||
+            p.source === "drop" ||
+            p.source === "paste" ||
+            p.source === "icon" ||
+            p.source === "cutout" ||
+            p.source === "library"
+              ? p.source
+              : undefined,
+          sourceLabel: typeof p.sourceLabel === "string" ? p.sourceLabel : undefined,
+        },
+      };
+    }
+    case "deleteAsset": {
+      const id = typeof raw.id === "string" && raw.id ? raw.id : typeof raw.assetId === "string" ? raw.assetId : "";
+      if (!id) throw new Error("缺少 id");
+      return { op, id };
     }
     case "importSite": {
       const mode = raw.mode;

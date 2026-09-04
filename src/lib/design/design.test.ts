@@ -10,6 +10,7 @@ import type { FolioDoc, GroupObj, TextObj, VecObj } from "@/lib/documents/types"
 import { auditDoc } from "@/lib/design/audit";
 import { applyConstraints } from "@/lib/design/constraints";
 import { defaultSystemTokens } from "@/lib/design/tokens";
+import { componentSyncProposal } from "@/lib/design/components";
 
 function docOf(objects: VecObj[] = [makeRect({ id: "r1", name: "塊", x: 40, y: 40, width: 100, height: 80, fill: solid("#161618") })]): FolioDoc {
   const board = { id: "ab1", name: "海報", x: 0, y: 0, width: 800, height: 600, background: "#f3f1ec" };
@@ -130,11 +131,111 @@ describe("components", () => {
     assert.ok(comp);
     const inst = created.doc!.layers[0]!.objects.find((o) => o.type === "group") as GroupObj;
     assert.equal(inst.componentId, comp!.id);
+    assert.equal(inst.componentRole, "main");
+    assert.ok(comp!.thumbnail?.startsWith("data:image/svg+xml"));
+    assert.ok(comp!.variants[0]?.thumbnail?.startsWith("data:image/svg+xml"));
     const placed = applyCommand(created.doc!, { op: "instantiateComponent", componentId: comp!.id, x: 200, y: 10 });
     assert.equal(placed.ok, true);
+    const copy = placed.doc!.layers[0]!.objects.find((o) => o.type === "group" && o.componentRole !== "main") as GroupObj;
+    assert.equal(copy.componentRole, "instance");
+    assert.notEqual(copy.id, inst.id);
     const variant = applyCommand(placed.doc!, { op: "addVariant", componentId: comp!.id, ids: ["b"], name: "次要" });
     assert.equal(variant.ok, true);
     assert.equal(variant.doc?.components?.[0]?.variants.length, 2);
+  });
+
+  it("writes back from an instance without syncing other copies until sync is true", () => {
+    const start = docOf([makeRect({ id: "a", name: "A", x: 10, y: 10, width: 40, height: 24, fill: solid("#161618") })]);
+    const created = applyCommand(start, { op: "createComponent", ids: ["a"], name: "鈕" });
+    const def = created.doc!.components![0]!;
+    const main = created.doc!.layers[0]!.objects.find((o) => o.type === "group") as GroupObj;
+    const placed = applyCommand(created.doc!, { op: "instantiateComponent", componentId: def.id, x: 200, y: 10 });
+    const copy = placed.doc!.layers[0]!.objects.find((o) => o.type === "group" && o.id !== main.id) as GroupObj;
+    const recolored = applyCommand(placed.doc!, { op: "updateColor", ids: [copy.children[0]!.id], target: "fill", color: "#c45c5c" });
+    const written = applyCommand(recolored.doc!, {
+      op: "updateComponent",
+      componentId: def.id,
+      instanceId: copy.id,
+      sync: false,
+    });
+    assert.equal(written.ok, true);
+    const afterWrite = written.doc!;
+    const childFill = (obj: VecObj) => (obj.fill.kind === "solid" ? obj.fill.color : "");
+    const mainAfter = afterWrite.layers[0]!.objects.find((o) => o.id === main.id) as GroupObj;
+    const copyAfter = afterWrite.layers[0]!.objects.find((o) => o.id === copy.id) as GroupObj;
+    assert.equal(childFill(copyAfter.children[0]!), "#c45c5c");
+    assert.equal(childFill(mainAfter.children[0]!), "#161618");
+    const variantObj = afterWrite.components![0]!.variants[0]!.objects[0]!;
+    assert.equal(childFill(variantObj), "#c45c5c");
+
+    const synced = applyCommand(afterWrite, { op: "updateComponent", componentId: def.id, sync: true });
+    const mainSynced = synced.doc!.layers[0]!.objects.find((o) => o.id === main.id) as GroupObj;
+    assert.equal(childFill(mainSynced.children[0]!), "#c45c5c");
+  });
+
+  it("detaches an instance so it no longer follows the component", () => {
+    const start = docOf([makeRect({ id: "a", name: "A", x: 10, y: 10, width: 40, height: 24 })]);
+    const created = applyCommand(start, { op: "createComponent", ids: ["a"], name: "鈕" });
+    const def = created.doc!.components![0]!;
+    const main = created.doc!.layers[0]!.objects.find((o) => o.type === "group") as GroupObj;
+    const placed = applyCommand(created.doc!, { op: "instantiateComponent", componentId: def.id, x: 120, y: 10 });
+    const copy = placed.doc!.layers[0]!.objects.find((o) => o.type === "group" && o.id !== main.id)!;
+    const detached = applyCommand(placed.doc!, { op: "detachInstance", ids: [copy.id] });
+    const after = findObject(detached.doc!, copy.id)!.obj as GroupObj;
+    assert.equal(after.componentId, undefined);
+    assert.equal(after.componentRole, undefined);
+    assert.equal(after.type, "group");
+    assert.ok(after.children.length >= 1);
+  });
+
+  it("inspect reports instance counts and roles; legacy docs without thumbs still apply", () => {
+    const start = docOf([makeRect({ id: "a", name: "A", x: 10, y: 10, width: 40, height: 24 })]);
+    const created = applyCommand(start, { op: "createComponent", ids: ["a"], name: "鈕" });
+    const info = inspectDoc(created.doc!);
+    assert.equal(info.components[0]?.instanceCount, 1);
+    assert.ok(info.components[0]?.thumbnail);
+    assert.ok(info.objects.some((o) => o.componentRole === "main"));
+
+    const legacy: FolioDoc = {
+      ...start,
+      components: [{ id: "old", name: "舊鈕", variants: [{ id: "default", name: "預設", objects: [makeRect({ id: "v", x: 0, y: 0, width: 10, height: 10 })] }] }],
+    };
+    const placed = applyCommand(legacy, { op: "instantiateComponent", componentId: "old", x: 40, y: 40 });
+    assert.equal(placed.ok, true);
+    const inst = placed.doc!.layers[0]!.objects.find((o) => o.type === "group" && o.componentId === "old") as GroupObj;
+    assert.equal(inst.componentRole, "instance");
+    const renamed = applyCommand(placed.doc!, { op: "updateComponent", componentId: "old", name: "還能改" });
+    assert.equal(renamed.ok, true);
+    assert.equal(renamed.doc?.components?.[0]?.name, "還能改");
+    assert.ok(renamed.doc?.components?.[0]?.thumbnail);
+  });
+
+  it("parses unlink_instance as detachInstance", () => {
+    const parsed = parseCommand({ op: "unlink_instance", ids: ["g1"] });
+    assert.equal(parsed.ok, true);
+    if (parsed.ok) assert.equal(parsed.command.op, "detachInstance");
+  });
+
+  it("wraps agent/mcp sync as proposeChanges and leaves canvas sync alone", () => {
+    const start = docOf([makeRect({ id: "a", name: "A", x: 10, y: 10, width: 40, height: 24 })]);
+    const created = applyCommand(start, { op: "createComponent", ids: ["a"], name: "鈕" });
+    const id = created.doc!.components![0]!.id;
+    const agent = componentSyncProposal(created.doc!, { op: "updateComponent", componentId: id, sync: true }, "agent");
+    assert.ok(agent);
+    assert.equal(agent!.op, "proposeChanges");
+    assert.match(agent!.summary ?? "", /實例/);
+    assert.equal(agent!.commands[0]?.op, "updateComponent");
+    const canvas = componentSyncProposal(created.doc!, { op: "updateComponent", componentId: id, sync: true }, "canvas");
+    assert.equal(canvas, null);
+    const mcpBatch = componentSyncProposal(
+      created.doc!,
+      { op: "batch", commands: [{ op: "updateComponent", componentId: id, sync: true }] },
+      "mcp",
+    );
+    assert.ok(mcpBatch);
+    assert.equal(mcpBatch!.op, "proposeChanges");
+    const already = componentSyncProposal(created.doc!, agent!, "agent");
+    assert.equal(already, null);
   });
 });
 
@@ -162,6 +263,7 @@ describe("templates", () => {
     const next = applyCommand(start, { op: "insertTemplate", template: "button" });
     assert.equal(next.ok, true);
     assert.ok((next.doc?.components?.length ?? 0) >= 1);
+    assert.ok(next.doc?.components?.[0]?.thumbnail?.startsWith("data:image/svg+xml"));
     const inst = next.doc!.layers[0]!.objects.find((o) => o.type === "group" && o.componentId);
     assert.ok(inst);
   });
@@ -193,6 +295,36 @@ describe("audit", () => {
     const fixed = applyCommand(start, tiny!.fix!.commands[0]!);
     const t = findObject(fixed.doc!, "t1")!.obj as TextObj;
     assert.equal(t.fontSize, 12);
+  });
+
+  it("flags clipped text in a fixed box and the fix restores auto height", () => {
+    const start = docOf([
+      makeText({
+        id: "t1",
+        name: "長文",
+        x: 40,
+        y: 40,
+        text: "第一行\n第二行\n第三行",
+        width: 120,
+        fontSize: 20,
+        lineHeight: 1,
+        autoHeight: false,
+        height: 22,
+      }),
+    ]);
+    const issues = auditDoc(start);
+    const clip = issues.find((i) => i.kind === "text-overflow");
+    assert.ok(clip);
+    assert.ok(clip!.fix);
+    const fixed = applyCommand(start, clip!.fix!.commands[0]!);
+    const t = findObject(fixed.doc!, "t1")!.obj as TextObj;
+    assert.equal(t.autoHeight, true);
+  });
+
+  it("flags a too-small shape", () => {
+    const start = docOf([makeRect({ id: "dot", name: "點", x: 40, y: 40, width: 4, height: 4, artboardId: "ab1" })]);
+    const issues = auditDoc(start);
+    assert.ok(issues.some((i) => i.kind === "too-small"));
   });
 
   it("inspect includes audit issues for agents", () => {

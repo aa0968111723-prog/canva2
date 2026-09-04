@@ -105,6 +105,16 @@
   user-select: none;
 }
 
+.no-callout input,
+.no-callout textarea,
+[data-canvas-host] input,
+[data-canvas-host] textarea {
+  -webkit-touch-callout: default;
+  -webkit-user-select: text;
+  user-select: text;
+  touch-action: manipulation;
+}
+
 .touch-none {
   touch-action: none;
 }

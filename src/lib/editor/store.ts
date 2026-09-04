@@ -5,6 +5,7 @@ import type {
   DesignToken,
   ExternalSource,
   Fill,
+  FolioAsset,
   FolioDoc,
   Layer,
   StudioId,
@@ -19,7 +20,20 @@ import type {
 import { DEFAULT_FILL, DEFAULT_STROKE } from "@/lib/documents/types";
 import { cloneDoc, createDoc, createFromPreset, makeLayer, nextName } from "@/lib/documents/factory";
 import { presetToPixels, type SizePreset } from "@/lib/documents/presets";
-import { deleteDocument, loadDocument, saveDocument } from "@/lib/documents/storage";
+import {
+  clearDraft,
+  deleteDocument,
+  deleteVersion,
+  listVersions,
+  loadDocument,
+  loadDraft,
+  loadVersion,
+  packDoc,
+  saveDocument,
+  saveDraft,
+  saveVersion,
+  type VersionMeta,
+} from "@/lib/documents/storage";
 import { SAMPLE_TEMPLATES } from "@/lib/documents/samples";
 import {
   exportFrame,
@@ -33,19 +47,35 @@ import {
 import { applyCommand } from "@/lib/commands/apply";
 import { parseCommand } from "@/lib/commands/parse";
 import { runCommand } from "@/lib/commands/run";
+import { findObject, mapObjectTree, summarizeDoc } from "@/lib/commands/walk";
 import type { CommandRecord, CommandResult, CommandSource, FolioCommand, ImportSiteCommand } from "@/lib/commands/types";
+import { adaptSyncProposal } from "@/lib/design/adapt";
+import { auditLayoutProposal } from "@/lib/design/audit";
+import { componentSyncProposal } from "@/lib/design/components";
+import { cutoutFlatBackground, findAsset, iconToAsset, ICON_CATALOG, sourceLabel, stripAssetFromObjects } from "@/lib/design/assets";
 import { applyConstraints } from "@/lib/design/constraints";
 import { toolsInPersona } from "@/lib/editor/catalog";
 import { thumbnailDataUrl } from "@/lib/editor/draw";
-import { translateObj } from "@/lib/editor/geometry";
+import { translateObj, flipMany, objWorldBounds, unionBounds } from "@/lib/editor/geometry";
+import { disposeAllImages, disposeAssetImages, fileToImageSource, imageDataToPng, rasterAssetPixels } from "@/lib/editor/image-bank";
 import { toCurves, cloneTree } from "@/lib/editor/convert";
-import { shouldMergeNudge } from "@/lib/editor/history-merge";
+import {
+  gestureOpFromLabel,
+  shouldMergeAgentBurst,
+  shouldMergeCanvasGesture,
+  shouldMergeNudge,
+  shouldMergeRepeat,
+  shouldMergeText,
+} from "@/lib/editor/history-merge";
+import { diffDocs, type DocDiff } from "@/lib/editor/history-diff";
+import { reorderInTree } from "@/lib/editor/layer-tree";
 import { requestCanvasPaint } from "@/lib/editor/paint-bus";
 import { selectableOnArtboard } from "@/lib/editor/select";
-import { alignDeltas, distributeDeltas, selectedObjects, type AlignEdge } from "@/lib/editor/arrange";
+import { alignDeltas, distributeDeltas, matchSizeObjects, selectedObjects, type AlignEdge, type MatchSizeAxis } from "@/lib/editor/arrange";
 import { effectiveMods, type KeyMods, type ModId } from "@/lib/editor/mods";
 import { loadWorkspacePrefs, saveWorkspacePrefs } from "@/lib/editor/prefs";
 import type { SnapGuide } from "@/lib/editor/snap";
+import { zoomAt, clampView } from "@/lib/editor/coords";
 import { getBridgeHost } from "@/lib/site/bridge/host";
 import {
   cloneImageData,
@@ -59,8 +89,12 @@ import { roundPx, unitToPx } from "@/lib/units";
 import { publishDocument } from "@/lib/publish/actions";
 import { fetchWebsiteMeta, fetchWebsiteProbe } from "@/lib/publish/website";
 
-type Hist = {
+export type HistorySnap = {
   label: string;
+  at: number;
+  op?: string;
+  source?: CommandSource;
+  affectedIds?: string[];
   layers: Layer[];
   background: string;
   artboards: Artboard[];
@@ -68,7 +102,20 @@ type Hist = {
   styles: TextStyle[];
   components: ComponentDef[];
   sources: ExternalSource[];
+  assets: FolioAsset[];
   pixels?: Record<string, ImageData>;
+};
+
+type Hist = HistorySnap;
+
+export type PendingRecovery = {
+  updatedAt: number;
+  summary: string;
+};
+
+export type HistoryCompare = {
+  title: string;
+  diff: DocDiff;
 };
 
 export type DesignProposal = {
@@ -147,6 +194,7 @@ function snapshot(doc: FolioDoc, withPixels: boolean): Hist {
   }
   return {
     label: "",
+    at: Date.now(),
     layers,
     background: doc.background,
     artboards: structuredClone(doc.artboards ?? []),
@@ -154,6 +202,7 @@ function snapshot(doc: FolioDoc, withPixels: boolean): Hist {
     styles: structuredClone(doc.styles ?? []),
     components: structuredClone(doc.components ?? []),
     sources: structuredClone(doc.sources ?? []),
+    assets: structuredClone(doc.assets ?? []),
     pixels: withPixels ? pixels : undefined,
   };
 }
@@ -171,11 +220,92 @@ function restoreHist(doc: FolioDoc, h: Hist): FolioDoc {
     styles: structuredClone(h.styles ?? []),
     components: structuredClone(h.components ?? []),
     sources: structuredClone(h.sources ?? []),
+    assets: structuredClone(h.assets ?? []),
   };
 }
 
+function histToDoc(doc: FolioDoc, h: Hist): FolioDoc {
+  return {
+    ...doc,
+    layers: structuredClone(h.layers) as Layer[],
+    background: h.background,
+    artboards: h.artboards.length ? structuredClone(h.artboards) : undefined,
+    tokens: structuredClone(h.tokens),
+    styles: structuredClone(h.styles ?? []),
+    components: structuredClone(h.components ?? []),
+    sources: structuredClone(h.sources ?? []),
+    assets: structuredClone(h.assets ?? []),
+  };
+}
+
+function stripHistAsset(h: Hist, assetId: string): Hist {
+  return {
+    ...h,
+    assets: (h.assets ?? []).filter((a) => a.id !== assetId),
+    layers: h.layers.map((l) => ({ ...l, objects: stripAssetFromObjects(l.objects, assetId) })),
+    components: h.components.map((c) => ({
+      ...c,
+      variants: c.variants.map((v) => ({ ...v, objects: stripAssetFromObjects(v.objects, assetId) })),
+    })),
+  };
+}
+
+function commandIds(cmd: FolioCommand): string[] {
+  if ("ids" in cmd && Array.isArray(cmd.ids) && cmd.ids.length) return cmd.ids;
+  if ("id" in cmd && typeof cmd.id === "string") return [cmd.id];
+  return [];
+}
+
+async function hydrateDocPixels(doc: FolioDoc) {
+  for (const l of doc.layers) {
+    if (l.kind !== "pixel") continue;
+    if (l.pixels) {
+      try {
+        await hydrateFromUrl(l.id, l.pixels, doc.width, doc.height);
+      } catch {
+        /* empty */
+      }
+    }
+    if (l.pixelsByBoard) {
+      for (const [abId, url] of Object.entries(l.pixelsByBoard)) {
+        const ab = doc.artboards?.find((a) => a.id === abId);
+        if (!ab) continue;
+        try {
+          await hydrateFromUrl(pixelKey(l.id, abId), url, ab.width, ab.height);
+        } catch {
+          /* empty */
+        }
+      }
+    }
+  }
+}
+
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let draftTimer: ReturnType<typeof setTimeout> | null = null;
+let versionTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingVersionName = "";
+let pendingVersionDocId = "";
+let pendingVersionEpoch = 0;
 let editorEpoch = 0;
+let persistTail: Promise<void> = Promise.resolve();
+const MAX_HISTORY = 40;
+
+const SESSION_CLEAR = {
+  selectedIds: [] as string[],
+  selectedArtboardId: null as string | null,
+  past: [] as Hist[],
+  future: [] as Hist[],
+  commandLog: [] as CommandRecord[],
+  lastCommand: null as CommandRecord | null,
+  proposal: null as DesignProposal | null,
+  proposalDoc: null as FolioDoc | null,
+  proposalPreview: false,
+  editingTextId: null as string | null,
+  pendingRenameId: null as string | null,
+  historyCompare: null as HistoryCompare | null,
+  pendingRecovery: null as PendingRecovery | null,
+  versions: [] as VersionMeta[],
+};
 
 type EditorState = {
   doc: FolioDoc | null;
@@ -213,7 +343,9 @@ type EditorState = {
   saveState: SaveState;
   persistHint: boolean;
   editingTextId: string | null;
+  pendingRenameId: string | null;
   addBoardOpen: boolean;
+  adaptOpen: boolean;
   publishOpen: boolean;
   tick: number;
   lockedMods: ModId[];
@@ -233,16 +365,27 @@ type EditorState = {
   proposal: DesignProposal | null;
   proposalDoc: FolioDoc | null;
   proposalPreview: boolean;
+  ignoredAuditIds: string[];
+  versions: VersionMeta[];
+  pendingRecovery: PendingRecovery | null;
+  historyCompare: HistoryCompare | null;
+  helpOpen: boolean;
+  paletteOpen: boolean;
 
   load: (id: string) => Promise<void>;
   close: () => Promise<void>;
   setPersona: (p: Persona) => void;
   setTool: (t: ToolId) => void;
   select: (ids: string[], additive?: boolean) => void;
+  renameObject: (id: string, name: string) => void;
+  beginRename: (id: string | null) => void;
+  reorderNode: (fromId: string, toId: string, place: "before" | "after") => void;
   selectArtboard: (id: string | null) => void;
   setActiveLayer: (id: string | null) => void;
   setView: (v: Partial<Pick<EditorState, "zoom" | "panX" | "panY">>) => void;
   fit: (cssW: number, cssH: number, compact?: boolean) => void;
+  fitSelection: (cssW: number, cssH: number) => void;
+  zoomBy: (factor: number, cssW: number, cssH: number) => void;
   focusArtboard: (id: string, cssW: number, cssH: number) => void;
   setPreview: (v: boolean) => void;
   toggleRail: (side: "left" | "right") => void;
@@ -257,6 +400,10 @@ type EditorState = {
   mutate: (label: string, fn: (doc: FolioDoc) => FolioDoc, pixels?: boolean) => void;
   dispatch: (raw: unknown, source?: CommandSource) => CommandResult;
   addObject: (obj: VecObj, layerId?: string) => void;
+  importImages: (files: File[] | FileList, at?: { x: number; y: number }, source?: FolioAsset["source"]) => Promise<{ ok: boolean; count: number; error?: string }>;
+  placeIcon: (iconId: string, at?: { x: number; y: number }) => CommandResult | null;
+  replaceSelectedImage: (file: File) => Promise<{ ok: boolean; error?: string }>;
+  cutoutSelection: () => Promise<{ ok: boolean; error?: string }>;
   updateObjects: (label: string, fn: (obj: VecObj) => VecObj) => void;
   deleteSelection: () => void;
   duplicateSelection: (dx?: number, dy?: number) => void;
@@ -268,8 +415,11 @@ type EditorState = {
   convertSelection: () => void;
   bringToFront: () => void;
   sendToBack: () => void;
+  nudgeZ: (dir: -1 | 1) => void;
+  flipSelection: (axis: "h" | "v") => void;
   alignSelection: (edge: AlignEdge) => void;
   distributeSelection: (axis: "h" | "v") => void;
+  matchSizeSelection: (axis: MatchSizeAxis) => void;
   nudgeSelection: (dx: number, dy: number) => void;
   selectAll: () => void;
   toggleSelectionLock: () => void;
@@ -299,6 +449,7 @@ type EditorState = {
   renameArtboard: (id: string, name: string) => void;
   rehomeSelection: () => void;
   setAddBoardOpen: (v: boolean) => void;
+  setAdaptOpen: (v: boolean) => void;
   setPublishOpen: (v: boolean) => void;
   importWebsite: (urlOrInput: string | ImportWebsiteInput) => Promise<CommandResult>;
   updateWebsite: (sourceId: string, patch: NonNullable<ImportWebsiteInput["patch"]>) => CommandResult;
@@ -316,37 +467,120 @@ type EditorState = {
   applyProposal: () => CommandResult | null;
   rejectProposal: () => void;
   setProposalPreview: (v: boolean) => void;
+  ignoreAudit: (id: string) => void;
+  restoreIgnoredAudits: () => void;
+  abortPending: () => void;
+  resetSession: () => void;
+  nameVersion: (name?: string, source?: string) => Promise<VersionMeta | null>;
+  restoreVersion: (id: string) => Promise<boolean>;
+  removeVersion: (id: string) => Promise<void>;
+  refreshVersions: () => Promise<void>;
+  restorePast: (index: number) => void;
+  comparePast: (index: number) => void;
+  compareVersion: (id: string) => Promise<void>;
+  clearCompare: () => void;
+  restoreDraft: () => Promise<boolean>;
+  discardDraft: () => Promise<void>;
+  flushDraft: () => Promise<void>;
+  setHelpOpen: (v: boolean) => void;
+  setPaletteOpen: (v: boolean) => void;
 };
 
 const prefs = typeof window !== "undefined" ? loadWorkspacePrefs() : {};
 
-async function persistNow() {
+async function persistNow(expectEpoch = editorEpoch, expectId?: string) {
+  const run = persistTail.then(() => persistLatest(expectEpoch, expectId), () => persistLatest(expectEpoch, expectId));
+  persistTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+async function persistLatest(expectEpoch: number, expectId?: string) {
   const st = useEditor.getState();
   if (!st.doc) return;
+  if (expectEpoch !== editorEpoch) return;
+  if (expectId && st.doc.id !== expectId) return;
+  const packed = { ...st.doc, updatedAt: Date.now() };
+  const docId = packed.id;
+  const epoch = editorEpoch;
+  const recovering = !!st.pendingRecovery;
   useEditor.setState({ saveState: "saving" });
   try {
-    const packed = { ...st.doc, updatedAt: Date.now() };
     let thumb: string | null = null;
     try {
       thumb = thumbnailDataUrl(packed);
     } catch {
       thumb = null;
     }
+    if (editorEpoch !== epoch || useEditor.getState().doc?.id !== docId) return;
     await saveDocument(packed, thumb);
-    useEditor.setState((s) => (s.doc?.id === packed.id ? { saveState: "saved", doc: { ...s.doc, updatedAt: packed.updatedAt } } : {}));
+    if (editorEpoch !== epoch || useEditor.getState().doc?.id !== docId) return;
+    if (!useEditor.getState().pendingRecovery) await clearDraft(docId);
+    if (editorEpoch !== epoch) return;
+    useEditor.setState((s) =>
+      s.doc?.id === packed.id ? { saveState: recovering || s.pendingRecovery ? s.saveState : "saved", doc: { ...s.doc, updatedAt: packed.updatedAt } } : {},
+    );
   } catch {
-    useEditor.setState({ saveState: "error" });
+    if (editorEpoch !== epoch) return;
+    useEditor.setState((s) => (s.doc?.id === docId ? { saveState: "error" } : {}));
   }
+}
+
+function drainPersist() {
+  return persistTail;
 }
 
 function scheduleSave() {
   const st = useEditor.getState();
   if (!st.doc) return;
+  const docId = st.doc.id;
+  const epoch = editorEpoch;
   useEditor.setState({ saveState: "unsaved" });
   if (saveTimer) clearTimeout(saveTimer);
+  if (draftTimer) clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    const live = useEditor.getState();
+    if (!live.doc || live.doc.id !== docId || editorEpoch !== epoch) return;
+    if (live.pendingRecovery) return;
+    void saveDraft(live.doc);
+  }, 160);
   saveTimer = setTimeout(() => {
-    void persistNow();
+    void persistNow(epoch, docId);
   }, 700);
+}
+
+function queueAutoVersion(name: string) {
+  const docId = useEditor.getState().doc?.id ?? "";
+  const epoch = editorEpoch;
+  if (!versionTimer) {
+    pendingVersionName = name;
+    pendingVersionDocId = docId;
+    pendingVersionEpoch = epoch;
+  }
+  if (versionTimer) clearTimeout(versionTimer);
+  versionTimer = setTimeout(() => {
+    versionTimer = null;
+    if (editorEpoch !== pendingVersionEpoch) return;
+    if (useEditor.getState().doc?.id !== pendingVersionDocId) return;
+    void useEditor.getState().nameVersion(pendingVersionName, "agent");
+  }, 400);
+}
+
+function clearTimers() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (draftTimer) {
+    clearTimeout(draftTimer);
+    draftTimer = null;
+  }
+  if (versionTimer) {
+    clearTimeout(versionTimer);
+    versionTimer = null;
+  }
 }
 
 export const useEditor = create<EditorState>((set, get) => ({
@@ -365,7 +599,7 @@ export const useEditor = create<EditorState>((set, get) => ({
   rightCollapsed: false,
   leftOpen: false,
   rightOpen: false,
-  pinnedStudio: "layers",
+  pinnedStudio: null,
   colorTarget: "fill",
   fill: DEFAULT_FILL,
   stroke: DEFAULT_STROKE,
@@ -385,7 +619,9 @@ export const useEditor = create<EditorState>((set, get) => ({
   saveState: "saved",
   persistHint: false,
   editingTextId: null,
+  pendingRenameId: null,
   addBoardOpen: false,
+  adaptOpen: false,
   publishOpen: false,
   tick: 0,
   lockedMods: [],
@@ -405,40 +641,52 @@ export const useEditor = create<EditorState>((set, get) => ({
   proposal: null,
   proposalDoc: null,
   proposalPreview: false,
+  ignoredAuditIds: [],
+  versions: [],
+  pendingRecovery: null,
+  historyCompare: null,
+  helpOpen: false,
+  paletteOpen: false,
 
   load: async (id) => {
+    const prev = get().doc;
+    clearTimers();
+    if (prev && prev.id !== id) {
+      await persistNow(editorEpoch, prev.id);
+    }
+    await drainPersist();
     const epoch = ++editorEpoch;
-    set({ status: "loading", selectedIds: [], selectedArtboardId: null, past: [], future: [], preview: false });
-    const doc = await loadDocument(id);
+    disposeAllImages();
+    set({
+      status: "loading",
+      preview: false,
+      heldMods: [],
+      helpOpen: false,
+      paletteOpen: false,
+      ignoredAuditIds: [],
+      ...SESSION_CLEAR,
+    });
+    const saved = await loadDocument(id);
+    const draft = await loadDraft(id);
     if (epoch !== editorEpoch) return;
+    let doc = saved;
+    let recovery: PendingRecovery | null = null;
+    if (!doc && draft) {
+      doc = draft.packed;
+    } else if (doc && draft && draft.updatedAt > doc.updatedAt + 250) {
+      recovery = { updatedAt: draft.updatedAt, summary: summarizeDoc(draft.packed) };
+    }
     if (!doc) {
       set({ status: "missing", doc: null });
       return;
     }
     doc.openedAt = Date.now();
-    for (const l of doc.layers) {
-      if (l.kind !== "pixel") continue;
-      if (l.pixels) {
-        try {
-          await hydrateFromUrl(l.id, l.pixels, doc.width, doc.height);
-        } catch {
-          /* empty */
-        }
-      }
-      if (l.pixelsByBoard) {
-        for (const [abId, url] of Object.entries(l.pixelsByBoard)) {
-          const ab = doc.artboards?.find((a) => a.id === abId);
-          if (!ab) continue;
-          try {
-            await hydrateFromUrl(pixelKey(l.id, abId), url, ab.width, ab.height);
-          } catch {
-            /* empty */
-          }
-        }
-      }
-    }
+    await hydrateDocPixels(doc);
     if (epoch !== editorEpoch) return;
     const live = [...doc.layers].reverse().find((l) => l.kind === "vector") ?? doc.layers[0];
+    const ignored = loadWorkspacePrefs().ignoredAudit?.[doc.id] ?? [];
+    const versions = await listVersions(doc.id);
+    if (epoch !== editorEpoch) return;
     set({
       doc,
       status: "ready",
@@ -447,23 +695,43 @@ export const useEditor = create<EditorState>((set, get) => ({
       persona: "vector",
       tool: "move",
       selectedIds: [],
-      saveState: "saved",
+      saveState: recovery ? "unsaved" : "saved",
       persistHint: typeof indexedDB !== "undefined",
+      ignoredAuditIds: ignored,
+      versions,
+      pendingRecovery: recovery,
+      past: [],
+      future: [],
+      commandLog: [],
+      lastCommand: null,
+      proposal: null,
+      proposalDoc: null,
+      proposalPreview: false,
+      editingTextId: null,
+      historyCompare: null,
     });
-    void saveDocument(doc);
+    if (!recovery) void saveDocument(doc);
   },
 
   close: async () => {
+    const current = get().doc;
     const epoch = ++editorEpoch;
-    if (saveTimer) {
-      clearTimeout(saveTimer);
-      saveTimer = null;
-    }
-    await persistNow();
+    clearTimers();
+    if (current) await persistNow(epoch, current.id);
+    await drainPersist();
     if (epoch !== editorEpoch) return;
-    const ids = new Set(get().doc?.layers.filter((l) => l.kind === "pixel").map((l) => l.id) ?? []);
+    const ids = new Set(current?.layers.filter((l) => l.kind === "pixel").map((l) => l.id) ?? []);
     disposeMissing(ids);
-    set({ doc: null, status: "idle", selectedIds: [], selectedArtboardId: null, past: [], future: [], heldMods: [], proposal: null, proposalDoc: null, proposalPreview: false });
+    disposeAllImages();
+    set({
+      doc: null,
+      status: "idle",
+      heldMods: [],
+      helpOpen: false,
+      paletteOpen: false,
+      ignoredAuditIds: [],
+      ...SESSION_CLEAR,
+    });
   },
 
   setPersona: (p) => {
@@ -480,25 +748,38 @@ export const useEditor = create<EditorState>((set, get) => ({
       }
       set({ selectedIds: [...cur] });
     } else set({ selectedIds: ids });
+    const nextIds = get().selectedIds;
+    const pending = get().pendingRenameId;
+    if (pending && !nextIds.includes(pending)) set({ pendingRenameId: null });
     const doc = get().doc;
     if (doc && ids[0]) {
-      for (const l of doc.layers) {
-        if (l.objects.some((o) => o.id === ids[0])) {
-          set({ activeLayerId: l.id });
-          const obj = l.objects.find((o) => o.id === ids[0]);
-          if (obj) {
-            set({
-              fill: obj.fill,
-              stroke: obj.stroke,
-              selectedArtboardId: obj.artboardId ?? get().selectedArtboardId,
-            });
-            if (obj.type === "text") set({ fontSize: obj.fontSize, fontWeight: obj.fontWeight, fontFamily: obj.fontFamily });
-            if (obj.type === "rect") set({ rectCorner: obj.corner });
-            if (obj.type === "polygon") set({ polygonSides: obj.sides });
-          }
-        }
+      const hit = findObject(doc, ids[0]);
+      if (hit) {
+        set({
+          activeLayerId: hit.layer.id,
+          fill: hit.obj.fill,
+          stroke: hit.obj.stroke,
+          selectedArtboardId: hit.obj.artboardId ?? get().selectedArtboardId,
+        });
+        if (hit.obj.type === "text") set({ fontSize: hit.obj.fontSize, fontWeight: hit.obj.fontWeight, fontFamily: hit.obj.fontFamily });
+        if (hit.obj.type === "rect" || hit.obj.type === "image") set({ rectCorner: hit.obj.corner });
+        if (hit.obj.type === "polygon") set({ polygonSides: hit.obj.sides });
       }
     }
+  },
+  renameObject: (id, name) => {
+    get().updateObjects("重新命名", (o) => (o.id === id ? { ...o, name } : o));
+  },
+  beginRename: (id) => set({ pendingRenameId: id }),
+  reorderNode: (fromId, toId, place) => {
+    get().mutate("排序", (doc) => ({
+      ...doc,
+      layers: doc.layers.map((l) => {
+        if (l.kind !== "vector") return l;
+        const next = reorderInTree(l.objects, fromId, toId, place);
+        return next ? { ...l, objects: next } : l;
+      }),
+    }));
   },
   selectArtboard: (id) => set({ selectedArtboardId: id, selectedIds: [] }),
   setActiveLayer: (id) => set({ activeLayerId: id, selectedIds: [] }),
@@ -520,6 +801,29 @@ export const useEditor = create<EditorState>((set, get) => ({
       return;
     }
     set(fitRect(0, 0, doc.width, doc.height, cssW, cssH, 56));
+  },
+  fitSelection: (cssW, cssH) => {
+    const doc = get().doc;
+    if (!doc) return;
+    const ids = get().selectedIds;
+    const objs = ids.length ? selectedObjects(doc, ids) : [];
+    if (!objs.length) {
+      get().fit(cssW, cssH, cssW < 720);
+      return;
+    }
+    const u = unionBounds(objs.map(objWorldBounds));
+    const pad = Math.max(24, Math.min(u.width, u.height) * 0.08);
+    set(fitRect(u.x, u.y, Math.max(8, u.width), Math.max(8, u.height), cssW, cssH, pad));
+  },
+  zoomBy: (factor, cssW, cssH) => {
+    const st = get();
+    const next = zoomAt({ x: cssW / 2, y: cssH / 2 }, st, st.zoom * factor);
+    const doc = st.doc;
+    if (!doc) {
+      set(next);
+      return;
+    }
+    set(clampView(next, unionFrames(doc), cssW, cssH));
   },
   focusArtboard: (id, cssW, cssH) => {
     const doc = get().doc;
@@ -566,7 +870,9 @@ export const useEditor = create<EditorState>((set, get) => ({
     set(p);
     const selectedIds = get().selectedIds;
     if (p.rectCorner != null) {
-      get().updateObjects("圓角", (o) => (o.type === "rect" && selectedIds.includes(o.id) ? { ...o, corner: p.rectCorner! } : o));
+      get().updateObjects("圓角", (o) =>
+        (o.type === "rect" || o.type === "image") && selectedIds.includes(o.id) ? { ...o, corner: p.rectCorner! } : o,
+      );
     }
     if (p.polygonSides != null) {
       get().updateObjects("邊數", (o) =>
@@ -596,7 +902,22 @@ export const useEditor = create<EditorState>((set, get) => ({
     const next = syncExtent(fn(doc));
     const ids = new Set(next.layers.filter((l) => l.kind === "pixel").map((l) => l.id));
     disposeMissing(ids);
-    set({ doc: { ...next, updatedAt: Date.now() }, past: [...get().past, snap].slice(-40), future: [] });
+    set({
+      doc: { ...next, updatedAt: Date.now() },
+      past: [...get().past, snap].slice(-MAX_HISTORY),
+      future: [],
+      lastCommand: {
+        id: uid(),
+        at: Date.now(),
+        op: label,
+        label,
+        before: "",
+        after: "",
+        affectedIds: [],
+        ok: true,
+        source: "canvas",
+      },
+    });
     scheduleSave();
   },
 
@@ -604,7 +925,7 @@ export const useEditor = create<EditorState>((set, get) => ({
     const recId = uid();
     const at = Date.now();
     const push = (rec: CommandRecord) =>
-      set((s) => ({ commandLog: [...s.commandLog, rec].slice(-40), lastCommand: rec }));
+      set((s) => ({ commandLog: [...s.commandLog, rec].slice(-MAX_HISTORY), lastCommand: rec }));
     const parsed = parseCommand(raw);
     if (!parsed.ok) {
       const rec: CommandRecord = {
@@ -639,6 +960,11 @@ export const useEditor = create<EditorState>((set, get) => ({
       push(rec);
       return { ok: false, op: parsed.command.op, label: parsed.command.op, before: "", after: "", affectedIds: [], error: { code: "no_doc", message: "沒有開啟的文件" } };
     }
+    const gated =
+      componentSyncProposal(doc, parsed.command, source) ??
+      adaptSyncProposal(doc, parsed.command, source) ??
+      auditLayoutProposal(doc, parsed.command, source);
+    if (gated) return get().dispatch(gated, source);
     if (parsed.command.op === "publish") {
       const rec: CommandRecord = {
         id: recId,
@@ -695,16 +1021,53 @@ export const useEditor = create<EditorState>((set, get) => ({
       push(rec);
       return result;
     }
+    const ids = result.affectedIds.length ? result.affectedIds : commandIds(parsed.command);
+    const last = get().lastCommand;
+    const merge =
+      (parsed.command.op === "updateText" && shouldMergeText(last, ids, at, undefined, source)) ||
+      shouldMergeAgentBurst(last, source, at);
+    if (merge) {
+      const next = syncExtent(result.doc);
+      const pixelSet = new Set(next.layers.filter((l) => l.kind === "pixel").map((l) => l.id));
+      disposeMissing(pixelSet);
+      set((s) => {
+        const log = s.commandLog.slice();
+        if (log.length) log[log.length - 1] = rec;
+        else log.push(rec);
+        return {
+          doc: { ...next, updatedAt: Date.now() },
+          lastCommand: rec,
+          commandLog: log.slice(-MAX_HISTORY),
+          selectedIds: result.selectIds ?? s.selectedIds,
+        };
+      });
+      scheduleSave();
+      if (source === "agent" || source === "mcp") queueAutoVersion(`AI · ${result.label}`);
+      return result;
+    }
     get().mutate(result.label, () => result.doc!);
+    if (parsed.command.op === "deleteAsset") {
+      const assetId = parsed.command.id;
+      disposeAssetImages(assetId);
+      set((s) => ({
+        past: s.past.map((h) => stripHistAsset(h, assetId)),
+        future: s.future.map((h) => stripHistAsset(h, assetId)),
+        clipboard: stripAssetFromObjects(s.clipboard, assetId),
+      }));
+    }
+    if (parsed.command.op === "updateAsset") {
+      disposeAssetImages(parsed.command.id);
+    }
     const artboardId = typeof result.result?.artboardId === "string" ? result.result.artboardId : undefined;
     const layerId = typeof result.result?.layerId === "string" ? result.result.layerId : undefined;
     set((s) => ({
-      commandLog: [...s.commandLog, rec].slice(-40),
+      commandLog: [...s.commandLog, rec].slice(-MAX_HISTORY),
       lastCommand: rec,
       selectedIds: result.selectIds ?? s.selectedIds,
       selectedArtboardId: artboardId ?? s.selectedArtboardId,
       activeLayerId: layerId ?? s.activeLayerId,
     }));
+    if (source === "agent" || source === "mcp") queueAutoVersion(`AI · ${result.label}`);
     return result;
   },
 
@@ -720,10 +1083,106 @@ export const useEditor = create<EditorState>((set, get) => ({
     );
   },
 
+  importImages: async (files, at, source = "upload") => {
+    const list = [...files].filter((f) => f.type.startsWith("image/") || /\.svg$/i.test(f.name));
+    if (!list.length) return { ok: false, count: 0, error: "沒有可匯入的圖片" };
+    const cmds: FolioCommand[] = [];
+    let i = 0;
+    for (const file of list) {
+      try {
+        const parts = await fileToImageSource(file);
+        if (!parts.preview) continue;
+        const asset: FolioAsset = {
+          id: uid(),
+          name: (file.name.replace(/\.[^.]+$/, "") || "圖片").slice(0, 80),
+          kind: parts.kind === "svg" ? "svg" : "raster",
+          mime: parts.mime,
+          width: parts.width,
+          height: parts.height,
+          preview: parts.preview,
+          original: parts.original,
+          source,
+          sourceLabel: sourceLabel(source),
+          createdAt: Date.now(),
+        };
+        cmds.push({
+          op: "addImage",
+          asset,
+          x: at ? at.x + i * 24 : undefined,
+          y: at ? at.y + i * 24 : undefined,
+        });
+        i += 1;
+      } catch {
+        /* skip unreadables */
+      }
+    }
+    if (!cmds.length) return { ok: false, count: 0, error: "無法讀取圖片" };
+    if (cmds.length === 1) get().dispatch(cmds[0], "canvas");
+    else get().dispatch({ op: "batch", commands: cmds, label: "匯入圖片" }, "canvas");
+    return { ok: true, count: cmds.length };
+  },
+
+  placeIcon: (iconId, at) => {
+    const icon = ICON_CATALOG.find((c) => c.id === iconId);
+    if (!icon) return null;
+    const doc = get().doc;
+    const existing = (doc?.assets ?? []).find((a) => a.source === "icon" && a.name === icon.name);
+    const asset = existing ?? iconToAsset(icon);
+    return get().dispatch({ op: "addImage", asset, x: at?.x, y: at?.y, name: icon.name }, "canvas");
+  },
+
+  replaceSelectedImage: async (file) => {
+    const id = get().selectedIds[0];
+    const doc = get().doc;
+    if (!id || !doc) return { ok: false, error: "請選一張圖片" };
+    const hit = findObject(doc, id);
+    if (!hit || hit.obj.type !== "image") return { ok: false, error: "請選一張圖片" };
+    try {
+      const parts = await fileToImageSource(file);
+      if (!parts.preview) return { ok: false, error: "無法讀取圖片" };
+      const src: FolioAsset["source"] = "upload";
+      const asset: FolioAsset = {
+        id: uid(),
+        name: (file.name.replace(/\.[^.]+$/, "") || "圖片").slice(0, 80),
+        kind: parts.kind === "svg" ? "svg" : "raster",
+        mime: parts.mime,
+        width: parts.width,
+        height: parts.height,
+        preview: parts.preview,
+        original: parts.original,
+        source: src,
+        sourceLabel: sourceLabel(src),
+        createdAt: Date.now(),
+      };
+      const result = get().dispatch({ op: "replaceImage", id, asset }, "canvas");
+      return result.ok ? { ok: true } : { ok: false, error: result.error?.message };
+    } catch {
+      return { ok: false, error: "無法讀取圖片" };
+    }
+  },
+
+  cutoutSelection: async () => {
+    const id = get().selectedIds[0];
+    const doc = get().doc;
+    if (!id || !doc) return { ok: false, error: "請選一張圖片" };
+    const hit = findObject(doc, id);
+    if (!hit || hit.obj.type !== "image") return { ok: false, error: "請選一張圖片" };
+    const asset = findAsset(doc, hit.obj.assetId);
+    if (!asset || asset.kind !== "raster") return { ok: false, error: "去背只適用點陣圖。SVG 請改顏色。" };
+    const pixels = await rasterAssetPixels(asset);
+    if (!pixels) return { ok: false, error: "無法讀取圖片像素" };
+    const cut = cutoutFlatBackground(pixels.data, pixels.width, pixels.height);
+    if (!cut.applied) return { ok: false, error: "四角顏色不一致，去背只處理單色背景，不是 AI 去背。" };
+    const preview = await imageDataToPng(cut.pixels, pixels.width, pixels.height);
+    if (!preview) return { ok: false, error: "無法輸出去背結果" };
+    const result = get().dispatch({ op: "updateAsset", id: asset.id, patch: { preview, original: null } }, "canvas");
+    return result.ok ? { ok: true } : { ok: false, error: result.error?.message };
+  },
+
   updateObjects: (label, fn) => {
     get().mutate(label, (doc) => ({
       ...doc,
-      layers: doc.layers.map((l) => (l.kind === "vector" ? { ...l, objects: l.objects.map(fn) } : l)),
+      layers: doc.layers.map((l) => (l.kind === "vector" ? { ...l, objects: mapObjectTree(l.objects, fn) } : l)),
     }));
   },
 
@@ -844,19 +1303,91 @@ export const useEditor = create<EditorState>((set, get) => ({
     }));
   },
 
+  nudgeZ: (dir) => {
+    const ids = [...get().selectedIds];
+    if (!ids.length) return;
+    const idSet = new Set(ids);
+    const apply = (doc: FolioDoc): FolioDoc => ({
+      ...doc,
+      layers: doc.layers.map((l) => {
+        if (l.kind !== "vector") return l;
+        const objs = [...l.objects];
+        if (dir > 0) {
+          for (let i = objs.length - 2; i >= 0; i--) {
+            if (idSet.has(objs[i]!.id) && !idSet.has(objs[i + 1]!.id)) {
+              const tmp = objs[i]!;
+              objs[i] = objs[i + 1]!;
+              objs[i + 1] = tmp;
+            }
+          }
+        } else {
+          for (let i = 1; i < objs.length; i++) {
+            if (idSet.has(objs[i]!.id) && !idSet.has(objs[i - 1]!.id)) {
+              const tmp = objs[i]!;
+              objs[i] = objs[i - 1]!;
+              objs[i - 1] = tmp;
+            }
+          }
+        }
+        return { ...l, objects: objs };
+      }),
+    });
+    const op = dir > 0 ? "nudgeZ" : "nudgeZDown";
+    const last = get().lastCommand;
+    const now = Date.now();
+    if (shouldMergeRepeat(last, ids, op, now)) {
+      const doc = get().doc;
+      if (!doc) return;
+      set({
+        doc: { ...syncExtent(apply(doc)), updatedAt: now },
+        lastCommand: last ? { ...last, at: now } : last,
+      });
+      get().markDirty();
+      return;
+    }
+    get().mutate(dir > 0 ? "上移一層" : "下移一層", apply);
+    set({
+      lastCommand: {
+        id: uid(),
+        at: now,
+        op,
+        label: dir > 0 ? "上移一層" : "下移一層",
+        before: "",
+        after: "",
+        affectedIds: ids,
+        ok: true,
+        source: "shortcut",
+      },
+    });
+  },
+
+  flipSelection: (axis) => {
+    const doc = get().doc;
+    if (!doc) return;
+    const ids = get().selectedIds;
+    const objs = selectedObjects(doc, ids).filter((o) => !o.locked);
+    if (!objs.length) return;
+    const next = new Map(flipMany(objs, axis).map((o) => [o.id, o]));
+    get().updateObjects(axis === "h" ? "水平翻轉" : "垂直翻轉", (o) => next.get(o.id) ?? o);
+  },
+
   alignSelection: (edge) => {
     const doc = get().doc;
     if (!doc) return;
     const ids = get().selectedIds;
-    const objs = selectedObjects(doc, ids);
+    const objs = selectedObjects(doc, ids).filter((o) => !o.locked);
     if (!objs.length) return;
-    const ab = doc.artboards?.find((a) => a.id === get().selectedArtboardId);
-    const frame = ab
-      ? { x: ab.x, y: ab.y, width: ab.width, height: ab.height }
-      : objs.length === 1
-        ? { x: 0, y: 0, width: doc.width, height: doc.height }
+    const frame =
+      objs.length === 1
+        ? (() => {
+            const ab = doc.artboards?.find((a) => a.id === get().selectedArtboardId) ?? doc.artboards?.[0];
+            return ab
+              ? { x: ab.x, y: ab.y, width: ab.width, height: ab.height }
+              : { x: 0, y: 0, width: doc.width, height: doc.height };
+          })()
         : undefined;
     const deltas = alignDeltas(objs, edge, frame);
+    if (![...deltas.values()].some((d) => d.x || d.y)) return;
     get().updateObjects("對齊", (o) => {
       const d = deltas.get(o.id);
       return d ? translateObj(o, d.x, d.y) : o;
@@ -868,11 +1399,20 @@ export const useEditor = create<EditorState>((set, get) => ({
     if (!doc) return;
     const objs = selectedObjects(doc, get().selectedIds);
     const deltas = distributeDeltas(objs, axis);
-    if (!deltas.size) return;
+    if (![...deltas.values()].some((d) => d.x || d.y)) return;
     get().updateObjects("分布", (o) => {
       const d = deltas.get(o.id);
       return d ? translateObj(o, d.x, d.y) : o;
     });
+  },
+
+  matchSizeSelection: (axis) => {
+    const doc = get().doc;
+    if (!doc) return;
+    const next = matchSizeObjects(selectedObjects(doc, get().selectedIds), axis);
+    if (!next.length) return;
+    const byId = new Map(next.map((o) => [o.id, o]));
+    get().updateObjects(axis === "w" ? "等寬" : axis === "h" ? "等高" : "等尺寸", (o) => byId.get(o.id) ?? o);
   },
 
   nudgeSelection: (dx, dy) => {
@@ -989,6 +1529,7 @@ export const useEditor = create<EditorState>((set, get) => ({
         width: px.width,
         height: px.height,
         background: "#f3f1ec",
+        kind: preset.kind,
       },
       "canvas",
     );
@@ -1045,10 +1586,9 @@ export const useEditor = create<EditorState>((set, get) => ({
           ...l.objects
             .filter((o) => o.artboardId === id)
             .map((o) => {
-              const c = structuredClone(o) as VecObj;
-              c.id = uid();
+              const c = cloneTree(o, copy.x - src.x, copy.y - src.y);
               c.artboardId = copy.id;
-              return translateObj(c, copy.x - src.x, copy.y - src.y);
+              return c;
             }),
         ];
         if (l.kind !== "pixel") return { ...l, objects };
@@ -1087,11 +1627,12 @@ export const useEditor = create<EditorState>((set, get) => ({
       ...doc,
       layers: doc.layers.map((l) => ({
         ...l,
-        objects: l.objects.map((o) => (ids.has(o.id) ? rehomeObject(o, doc) : o)),
+        objects: mapObjectTree(l.objects, (o) => (ids.has(o.id) ? rehomeObject(o, doc) : o)),
       })),
     }));
   },
   setAddBoardOpen: (v) => set({ addBoardOpen: v }),
+  setAdaptOpen: (v) => set({ adaptOpen: v }),
   setPublishOpen: (v) => set({ publishOpen: v }),
 
   importWebsite: async (urlOrInput) => {
@@ -1115,7 +1656,7 @@ export const useEditor = create<EditorState>((set, get) => ({
         error: message,
         source: "canvas",
       };
-      set((s) => ({ commandLog: [...s.commandLog, rec].slice(-40), lastCommand: rec }));
+      set((s) => ({ commandLog: [...s.commandLog, rec].slice(-MAX_HISTORY), lastCommand: rec }));
       return { ok: false, op: "importSite", label: "匯入網站", before: "", after: "", affectedIds: [], error: { code: "io", message } };
     };
     try {
@@ -1228,7 +1769,7 @@ export const useEditor = create<EditorState>((set, get) => ({
       error: result.error?.message,
       source: "canvas",
     };
-    set((s) => ({ commandLog: [...s.commandLog, rec].slice(-40), lastCommand: rec }));
+    set((s) => ({ commandLog: [...s.commandLog, rec].slice(-MAX_HISTORY), lastCommand: rec }));
     return result;
   },
 
@@ -1238,7 +1779,15 @@ export const useEditor = create<EditorState>((set, get) => ({
     const prev = past[past.length - 1]!;
     const cur = snapshot(doc, !!prev.pixels);
     cur.label = "重做";
-    set({ doc: restoreHist(doc, prev), past: past.slice(0, -1), future: [...future, cur], selectedIds: [], tick: get().tick + 1 });
+    set({
+      doc: restoreHist(doc, prev),
+      past: past.slice(0, -1),
+      future: [...future, cur],
+      selectedIds: [],
+      lastCommand: null,
+      historyCompare: null,
+      tick: get().tick + 1,
+    });
     scheduleSave();
   },
   redo: () => {
@@ -1247,17 +1796,51 @@ export const useEditor = create<EditorState>((set, get) => ({
     const nxt = future[future.length - 1]!;
     const cur = snapshot(doc, !!nxt.pixels);
     cur.label = "復原";
-    set({ doc: restoreHist(doc, nxt), future: future.slice(0, -1), past: [...past, cur], selectedIds: [], tick: get().tick + 1 });
+    set({
+      doc: restoreHist(doc, nxt),
+      future: future.slice(0, -1),
+      past: [...past, cur],
+      selectedIds: [],
+      lastCommand: null,
+      historyCompare: null,
+      tick: get().tick + 1,
+    });
     scheduleSave();
   },
   setEditingText: (id) => set({ editingTextId: id }),
-  flush: () => persistNow(),
+  flush: () => persistNow(editorEpoch, get().doc?.id),
   checkpoint: (label, withPixels = true) => {
     const doc = get().doc;
     if (!doc) return;
+    const now = Date.now();
+    const op = gestureOpFromLabel(label);
+    const boardId = get().selectedArtboardId;
+    const ids = get().selectedIds.length ? get().selectedIds : boardId ? [boardId] : [];
+    const last = get().lastCommand;
+    if (op && shouldMergeCanvasGesture(last, ids, op, now)) {
+      if (last) set({ lastCommand: { ...last, at: now, label } });
+      return;
+    }
     const snap = snapshot(doc, withPixels);
     snap.label = label;
-    set({ past: [...get().past, snap].slice(-40), future: [] });
+    snap.op = op ?? label;
+    snap.source = "canvas";
+    snap.affectedIds = ids;
+    set({
+      past: [...get().past, snap].slice(-MAX_HISTORY),
+      future: [],
+      lastCommand: {
+        id: uid(),
+        at: now,
+        op: op ?? label,
+        label,
+        before: "",
+        after: "",
+        affectedIds: ids,
+        ok: true,
+        source: "canvas",
+      },
+    });
   },
   markDirty: () => {
     const doc = get().doc;
@@ -1289,7 +1872,7 @@ export const useEditor = create<EditorState>((set, get) => ({
     set({
       doc: {
         ...doc,
-        layers: doc.layers.map((l) => (l.kind === "vector" ? { ...l, objects: l.objects.map(fn) } : l)),
+        layers: doc.layers.map((l) => (l.kind === "vector" ? { ...l, objects: mapObjectTree(l.objects, fn) } : l)),
       },
     });
   },
@@ -1305,7 +1888,9 @@ export const useEditor = create<EditorState>((set, get) => ({
       }
     }
     set({ proposal: null, proposalDoc: null, proposalPreview: false });
-    return get().dispatch({ op: "batch", commands: p.commands, label: p.title }, p.source);
+    const result = get().dispatch({ op: "batch", commands: p.commands, label: p.title }, "canvas");
+    if (result.ok) void get().nameVersion(`AI · ${p.title}`, p.source);
+    return result;
   },
   rejectProposal: () => {
     const doc = get().doc;
@@ -1319,6 +1904,118 @@ export const useEditor = create<EditorState>((set, get) => ({
     set({ proposal: null, proposalDoc: null, proposalPreview: false });
   },
   setProposalPreview: (v) => set({ proposalPreview: v }),
+  ignoreAudit: (id) => {
+    const next = [...new Set([...get().ignoredAuditIds, id])];
+    set({ ignoredAuditIds: next });
+    const docId = get().doc?.id;
+    if (!docId) return;
+    const cur = loadWorkspacePrefs();
+    saveWorkspacePrefs({ ignoredAudit: { ...cur.ignoredAudit, [docId]: next } });
+  },
+  restoreIgnoredAudits: () => {
+    set({ ignoredAuditIds: [] });
+    const docId = get().doc?.id;
+    if (!docId) return;
+    const cur = loadWorkspacePrefs();
+    const map = { ...(cur.ignoredAudit ?? {}) };
+    delete map[docId];
+    saveWorkspacePrefs({ ignoredAudit: map });
+  },
+  abortPending: () => {
+    get().rejectProposal();
+    set({ historyCompare: null, lastCommand: null });
+  },
+  resetSession: () => {
+    clearTimers();
+    set({
+      ...SESSION_CLEAR,
+      heldMods: [],
+      helpOpen: false,
+      paletteOpen: false,
+    });
+  },
+  nameVersion: async (name, source = "manual") => {
+    const doc = get().doc;
+    if (!doc) return null;
+    const label = (name?.trim() || `版本 ${get().versions.length + 1}`).slice(0, 80);
+    const meta = await saveVersion({
+      docId: doc.id,
+      name: label,
+      source,
+      summary: summarizeDoc(doc),
+      packed: packDoc(doc),
+    });
+    const versions = await listVersions(doc.id);
+    if (get().doc?.id !== doc.id) return meta;
+    set({ versions });
+    return meta;
+  },
+  restoreVersion: async (id) => {
+    const rec = await loadVersion(id);
+    const doc = get().doc;
+    if (!rec || !doc || rec.docId !== doc.id) return false;
+    get().mutate(`還原「${rec.name}」`, () => rec.packed);
+    const live = get().doc;
+    if (live) await hydrateDocPixels(live);
+    requestCanvasPaint();
+    return true;
+  },
+  removeVersion: async (id) => {
+    await deleteVersion(id);
+    const docId = get().doc?.id;
+    if (!docId) return;
+    const versions = await listVersions(docId);
+    set({ versions });
+  },
+  refreshVersions: async () => {
+    const docId = get().doc?.id;
+    if (!docId) return;
+    const versions = await listVersions(docId);
+    set({ versions });
+  },
+  restorePast: (index) => {
+    const n = get().past.length - index;
+    for (let i = 0; i < n; i++) get().undo();
+  },
+  comparePast: (index) => {
+    const { past, doc } = get();
+    const snap = past[index];
+    if (!doc || !snap) return;
+    const before = histToDoc(doc, snap);
+    const after = index >= past.length - 1 ? doc : histToDoc(doc, past[index + 1]!);
+    set({ historyCompare: { title: snap.label || "步驟", diff: diffDocs(before, after) } });
+  },
+  compareVersion: async (id) => {
+    const rec = await loadVersion(id);
+    const doc = get().doc;
+    if (!rec || !doc || rec.docId !== doc.id) return;
+    set({ historyCompare: { title: rec.name, diff: diffDocs(rec.packed, doc) } });
+  },
+  clearCompare: () => set({ historyCompare: null }),
+  restoreDraft: async () => {
+    const id = get().doc?.id;
+    if (!id) return false;
+    const draft = await loadDraft(id);
+    if (!draft) return false;
+    get().mutate("恢復草稿", () => draft.packed);
+    const live = get().doc;
+    if (live) await hydrateDocPixels(live);
+    set({ pendingRecovery: null, saveState: "unsaved" });
+    requestCanvasPaint();
+    return true;
+  },
+  discardDraft: async () => {
+    const id = get().doc?.id;
+    if (id) await clearDraft(id);
+    set({ pendingRecovery: null });
+  },
+  flushDraft: async () => {
+    const st = get();
+    if (!st.doc || st.pendingRecovery) return;
+    await saveDraft(st.doc);
+  },
+  setHelpOpen: (v) => set({ helpOpen: v, paletteOpen: v ? false : get().paletteOpen }),
+  setPaletteOpen: (v) => set({ paletteOpen: v, helpOpen: v ? false : get().helpOpen }),
 }));
 
 export function liveMods() {

@@ -1,9 +1,10 @@
-import { commandToMcpText, mcpCommandPayload } from "@/lib/commands/apply";
+import { applyCommand, commandToMcpText, mcpCommandPayload } from "@/lib/commands/apply";
 import { inspectDoc } from "@/lib/commands/inspect";
 import { parseCommand } from "@/lib/commands/parse";
 import { runCommand, type CommandEffects } from "@/lib/commands/run";
 import { COMMAND_CATALOG, type FolioCommand } from "@/lib/commands/types";
 import { findObject, walkObjects } from "@/lib/commands/walk";
+import { adaptIssues, adaptSummary } from "@/lib/design/adapt";
 import { alignDeltas, type AlignEdge } from "@/lib/editor/arrange";
 import { exportFrame } from "@/lib/documents/artboards";
 import type { FolioDoc } from "@/lib/documents/types";
@@ -350,7 +351,7 @@ function staticTools(): ToolDef[] {
     },
     {
       name: "audit_document",
-      description: "執行設計檢查：對比、字級、溢出、對齊、間距、安全區、解析度、字體、品牌色。回傳問題與尚未套用的修正指令。唯讀。",
+      description: "執行設計檢查：對比、字級、溢出、對齊、間距、安全區、解析度、字體、品牌色、觸控區、元素太小。回傳問題與尚未套用的修正指令。唯讀。",
       inputSchema: schema({}),
       annotations: { title: "設計檢查", readOnlyHint: true, idempotentHint: true },
       access: "read",
@@ -421,6 +422,7 @@ function staticTools(): ToolDef[] {
             frame: s.frameStatus ? { state: s.frameStatus.state, reason: s.frameStatus.reason } : null,
             coopStatus: s.coopStatus ?? null,
             capabilities: s.coopCapabilities ?? [],
+            palette: s.palette ?? [],
           })),
           next: ["Live/Snapshot 可讀；寫入網站需 Cooperative SDK。import_website 為寫入工具。"],
         };
@@ -691,6 +693,54 @@ function staticTools(): ToolDef[] {
           next: dryRun ? ["設 dryRun:false 並帶入 token 以寫入 checkpoint"] : [`resources/read ${resourceUri(ctx.pub.id, `versions/${cp.id}`)}`],
         };
         return toolContent(body);
+      },
+    },
+    {
+      name: "adapt_artboard",
+      description:
+        "依現有畫板預覽另一個尺寸（手機／平板／桌面／社群／印刷）。mode：fixed 固定、scale 等比、reflow 依約束重排、independent 獨立版面。此工具只產生預覽，不會寫入；確認後用 apply_changes。代理不可自動重排整份作品。",
+      inputSchema: schema({
+        sourceId: { type: "string" },
+        width: { type: "number" },
+        height: { type: "number" },
+        mode: { type: "string", description: "fixed | scale | reflow | independent" },
+        placement: { type: "string", description: "copy（另開）或 in-place（改這張）。independent 只能 copy。" },
+        name: { type: "string" },
+        kind: { type: "string" },
+      }, ["sourceId", "width", "height", "mode"]),
+      annotations: { title: "預覽切換尺寸", readOnlyHint: true, destructiveHint: false },
+      access: "read",
+      handler: async (args, ctx, id) => {
+        const parsed = parseFolioCommand(
+          {
+            op: "adaptArtboard",
+            sourceId: args.sourceId,
+            width: args.width,
+            height: args.height,
+            mode: args.mode,
+            placement: args.placement,
+            name: args.name,
+            kind: args.kind,
+          },
+          id,
+        );
+        if (parsed.error) return parsed.error;
+        const result = applyCommand(ctx.pub.doc, parsed.command!, {});
+        const artboardId = typeof result.result?.artboardId === "string" ? result.result.artboardId : "";
+        const issues = result.ok && result.doc && artboardId ? adaptIssues(result.doc, artboardId) : [];
+        const body: ToolResultBody = {
+          summary: result.ok ? `尚未寫入。${adaptSummary(issues)}` : commandToMcpText(result),
+          affectedIds: result.affectedIds,
+          before: result.before,
+          after: result.after,
+          error: result.error ?? null,
+          dryRun: true,
+          persisted: false,
+          commands: [parsed.command!],
+          audit: { issues: issues.map((i) => ({ id: i.id, kind: i.kind, severity: i.severity, title: i.title, detail: i.detail, objectIds: i.objectIds })) },
+          next: result.ok ? ["用 apply_changes 並帶入 token、confirm:true、dryRun:false 套用"] : ["修正參數後再預覽"],
+        };
+        return toolContent(body, !result.ok);
       },
     },
     {

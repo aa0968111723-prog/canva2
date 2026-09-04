@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as PE, type WheelEvent as WE } from "react";
 import { toast } from "sonner";
-import { useWorkspaceLayout, isPhoneWidth } from "@/components/editor/use-layout";
+import { useWorkspaceLayout, isPhoneWidth, fitCanvas } from "@/components/editor/use-layout";
 import { ObjectMenu } from "@/components/editor/object-menu";
 import { SiteOverlay } from "@/components/editor/site-overlay";
-import { hasArtboards, labelHit, rehomeObject } from "@/lib/documents/artboards";
+import { composeCrop, cropFromBox } from "@/lib/design/assets";
+import { findObject } from "@/lib/commands/walk";
+import { hasArtboards, labelHit, rehomeObject, unionFrames } from "@/lib/documents/artboards";
 import {
   makeEllipse,
   makePath,
@@ -14,7 +16,7 @@ import {
   solid,
   stroke as mkStroke,
 } from "@/lib/documents/factory";
-import type { Artboard, Fill, FolioDoc, VecObj } from "@/lib/documents/types";
+import type { Artboard, Fill, FolioDoc, TextObj, VecObj } from "@/lib/documents/types";
 import { drawWorkspace, shapeDraft, type Draft } from "@/lib/editor/draw";
 import {
   applyArtboardHandle,
@@ -30,6 +32,8 @@ import {
   objBounds,
   objCenter,
   objWorldBounds,
+  keepRatioFor,
+  intersectBounds,
   resizeObj,
   rotateObjAround,
   rotatePt,
@@ -41,13 +45,19 @@ import {
   type Pt,
 } from "@/lib/editor/geometry";
 import { liveMods, useEditor } from "@/lib/editor/store";
-import { constrain45, snapBounds, snapPoint, type SnapGuide } from "@/lib/editor/snap";
+import { constrain45, snapBounds, snapPoint, snapResizedBounds, type SnapGuide } from "@/lib/editor/snap";
 import { sculptPath, smoothPoints, stabilizePoint } from "@/lib/editor/path-edit";
-import { floodFill, paintStroke } from "@/lib/editor/pixel-bank";
+import { floodFill, paintStroke, samplePixelColor } from "@/lib/editor/pixel-bank";
 import { pixelPaintTarget } from "@/lib/editor/pixel-target";
-import { clientToWorld, pinchView, shouldCancelDrawForPinch, zoomAt, type PinchStart } from "@/lib/editor/coords";
+import { capturePinch, clientToWorld, pinchView, shouldCancelDrawForPinch, zoomAt, clampView, type PinchStart } from "@/lib/editor/coords";
+import { HOLD_MS, isDoubleTap, movedPastThreshold, type TapStamp } from "@/lib/editor/touch";
 import { subscribeCanvasPaint, requestCanvasPaint } from "@/lib/editor/paint-bus";
 import { marqueeTooSmall, objectsInPolygon, objectsInRect } from "@/lib/editor/select";
+import { sourceOfArtboard } from "@/lib/site/source";
+import { isTypingTarget, matchHotkey } from "@/lib/editor/shortcuts";
+import { runHotkey } from "@/lib/editor/run-hotkey";
+import type { MeasureHud } from "@/lib/editor/measure";
+import { isAutoHeight, layoutTextObj, panToRevealBox, textBoxHeight } from "@/lib/editor/text-layout";
 
 type Pointer = { id: number; x: number; y: number };
 
@@ -55,39 +65,49 @@ type Gesture =
   | { kind: "idle" }
   | { kind: "pinch" }
   | { kind: "pan"; last: Pt }
-  | { kind: "move"; ids: string[]; origin: Pt; originals: VecObj[]; copied: boolean }
-  | { kind: "artboard"; id: string; last: Pt; moved: boolean }
+  | { kind: "move"; ids: string[]; origin: Pt; originals: VecObj[]; copied: boolean; startClient: Pt; pointerType: string }
+  | { kind: "artboard"; id: string; last: Pt; moved: boolean; startClient: Pt; pointerType: string }
   | { kind: "ab-resize"; id: string; handle: Handle; start: Artboard }
   | { kind: "resize"; ids: string[]; handle: Handle; starts: VecObj[]; box: Bounds }
   | { kind: "rotate"; ids: string[]; starts: VecObj[]; origin: Pt; startAng: number }
-  | { kind: "shape"; start: Pt }
+  | { kind: "shape"; start: Pt; startClient: Pt; pointerType: string }
   | { kind: "pencil"; points: Pt[] }
   | { kind: "paint"; last: Pt; key: string; w: number; h: number }
   | { kind: "node"; id: string; index: number }
   | { kind: "gradient"; id: string; start: Pt }
-  | { kind: "lasso"; points: Pt[] };
-
-let pinchLast: PinchStart | null = null;
+  | { kind: "lasso"; points: Pt[] }
+  | { kind: "crop"; id: string; start: Pt; startClient: Pt; pointerType: string };
 
 function findObj(doc: FolioDoc, id: string): VecObj | null {
-  for (const l of doc.layers) {
-    const o = l.objects.find((x) => x.id === id);
-    if (o) return o;
-  }
-  return null;
+  return findObject(doc, id)?.obj ?? null;
 }
 
 function mapDoc(doc: FolioDoc, map: (o: VecObj) => VecObj): FolioDoc {
   return {
     ...doc,
-    layers: doc.layers.map((l) => (l.kind === "vector" ? { ...l, objects: l.objects.map(map) } : l)),
+    layers: doc.layers.map((l) => (l.kind === "vector" ? { ...l, objects: mapObjectTreeFrom(l.objects, map) } : l)),
   };
+}
+
+function mapObjectTreeFrom(objects: VecObj[], map: (o: VecObj) => VecObj): VecObj[] {
+  return objects.map((obj) => {
+    const next = map(obj);
+    if (next.type === "group") {
+      const same = obj.type === "group" && next.children === obj.children;
+      return { ...next, children: same ? mapObjectTreeFrom(obj.children, map) : next.children };
+    }
+    return next;
+  });
 }
 
 function fillColor(fill: Fill) {
   if (fill.kind === "solid") return fill.color;
   if (fill.kind === "linear" || fill.kind === "radial") return fill.stops[0]?.color ?? "#161618";
   return "#161618";
+}
+
+function pointerKind(e: { pointerType?: string }): "fine" | "coarse" {
+  return e.pointerType === "touch" ? "coarse" : "fine";
 }
 
 function commitDraft(doc: FolioDoc | null, d: Draft, st: ReturnType<typeof useEditor.getState>) {
@@ -140,12 +160,15 @@ export function CanvasStage() {
   const fitted = useRef(false);
   const space = useRef(false);
   const size = useRef({ w: 0, h: 0, dpr: 1 });
-  const lastLabelTap = useRef<{ id: string; t: number } | null>(null);
-  const lastObjTap = useRef<{ id: string; t: number } | null>(null);
+  const lastLabelTap = useRef<TapStamp | null>(null);
+  const lastObjTap = useRef<TapStamp | null>(null);
+  const lastEmptyTap = useRef<TapStamp | null>(null);
+  const pinchRef = useRef<PinchStart | null>(null);
   const hold = useRef<ReturnType<typeof setTimeout> | null>(null);
   const holdOrigin = useRef<{ x: number; y: number } | null>(null);
   const overlayMap = useRef<((o: VecObj) => VecObj) | null>(null);
   const guidesRef = useRef<SnapGuide[]>([]);
+  const measureRef = useRef<MeasureHud | null>(null);
   const { phone } = useWorkspaceLayout();
   const [rename, setRename] = useState<{ id: string; name: string } | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; ids: string[] } | null>(null);
@@ -155,11 +178,10 @@ export function CanvasStage() {
   const doc = useEditor((s) => s.doc);
   const preview = useEditor((s) => s.preview);
   const editingTextId = useEditor((s) => s.editingTextId);
-  const overlayView = useEditor((s) => (s.editingTextId ? s.zoom + s.panX + s.panY : 0));
-  const zoom = useEditor.getState().zoom;
-  const panX = useEditor.getState().panX;
-  const panY = useEditor.getState().panY;
-  void overlayView;
+  const overlayActive = Boolean(editingTextId) || Boolean(rename);
+  const zoom = useEditor((s) => (overlayActive ? s.zoom : 0)) || useEditor.getState().zoom;
+  const panX = useEditor((s) => (overlayActive ? s.panX : 0)) || useEditor.getState().panX;
+  const panY = useEditor((s) => (overlayActive ? s.panY : 0)) || useEditor.getState().panY;
 
   const paint = useCallback(() => {
     const canvas = canvasRef.current;
@@ -197,9 +219,12 @@ export function CanvasStage() {
         snapGuides: guidesRef.current,
         showGrid: st.showGrid,
         showGuides: st.showGuides,
+        measure: measureRef.current,
+        handlePx: phone ? 14 : 8,
+        editingTextId: st.editingTextId,
       },
     );
-  }, []);
+  }, [phone]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -235,6 +260,29 @@ export function CanvasStage() {
     const r = host.getBoundingClientRect();
     if (r.width > 8 && r.height > 8) useEditor.getState().fit(r.width, r.height, phone);
   }, [phone, docId]);
+
+  useEffect(() => {
+    if (!editingTextId) return;
+    const host = hostRef.current;
+    if (!host) return;
+    const reveal = () => {
+      const st = useEditor.getState();
+      const obj = st.doc ? findObj(st.doc, editingTextId) : null;
+      if (!obj || obj.type !== "text") return;
+      const r = host.getBoundingClientRect();
+      const box = { x: obj.x, y: obj.y, width: obj.width, height: textBoxHeight(obj) };
+      const next = panToRevealBox(box, { zoom: st.zoom, panX: st.panX, panY: st.panY }, r.width, r.height, 20);
+      if (next) st.setView(next);
+    };
+    reveal();
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", reveal);
+    vv?.addEventListener("scroll", reveal);
+    return () => {
+      vv?.removeEventListener("resize", reveal);
+      vv?.removeEventListener("scroll", reveal);
+    };
+  }, [editingTextId]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -278,65 +326,18 @@ export function CanvasStage() {
       if (e.key === "Control") st.setKeys({ ctrl: down });
     };
     const down = (e: KeyboardEvent) => {
-      if (e.code === "Space") space.current = true;
+      if (e.code === "Space" && !isTypingTarget(e.target)) space.current = true;
       setModKeys(e, true);
-      const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
+      if (isTypingTarget(e.target) && e.key !== "Escape") return;
       const st = useEditor.getState();
-      const key = e.key.toLowerCase();
-      if ((e.metaKey || e.ctrlKey) && key === "z") {
-        e.preventDefault();
-        if (e.shiftKey) st.redo();
-        else st.undo();
+      if ((st.helpOpen || st.paletteOpen) && e.key !== "Escape") {
+        const peek = matchHotkey(e, st.persona);
+        if (peek?.kind !== "help" && peek?.kind !== "palette") return;
       }
-      if ((e.metaKey || e.ctrlKey) && key === "d") {
-        e.preventDefault();
-        st.duplicateSelection();
-      }
-      if ((e.metaKey || e.ctrlKey) && key === "g") {
-        e.preventDefault();
-        if (e.shiftKey) st.ungroupSelection();
-        else st.groupSelection();
-      }
-      if ((e.metaKey || e.ctrlKey) && key === "c") {
-        e.preventDefault();
-        st.copySelection();
-      }
-      if ((e.metaKey || e.ctrlKey) && key === "v") {
-        e.preventDefault();
-        st.pasteClipboard();
-      }
-      if ((e.metaKey || e.ctrlKey) && key === "x") {
-        e.preventDefault();
-        st.cutSelection();
-      }
-      if ((e.metaKey || e.ctrlKey) && key === "a") {
-        e.preventDefault();
-        st.selectAll();
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === "]") {
-        e.preventDefault();
-        st.bringToFront();
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === "[") {
-        e.preventDefault();
-        st.sendToBack();
-      }
-      if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") {
-        e.preventDefault();
-        const step = e.shiftKey ? 10 : 1;
-        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
-        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
-        st.nudgeSelection(dx, dy);
-      }
-      if (e.key === "Delete" || e.key === "Backspace") {
-        e.preventDefault();
-        st.deleteSelection();
-      }
-      if (e.key === "Escape") {
-        if (st.preview) st.setPreview(false);
-        else st.select([]);
-      }
+      const action = matchHotkey(e, st.persona);
+      if (!action) return;
+      e.preventDefault();
+      runHotkey(action);
     };
     const up = (e: KeyboardEvent) => {
       if (e.code === "Space") space.current = false;
@@ -348,6 +349,18 @@ export function CanvasStage() {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
     };
+  }, []);
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (isTypingTarget(e.target)) return;
+      const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith("image/") || /\.svg$/i.test(f.name));
+      if (!files.length) return;
+      e.preventDefault();
+      void useEditor.getState().importImages(files, undefined, "paste");
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
   }, []);
 
   const clearHold = () => {
@@ -371,20 +384,26 @@ export function CanvasStage() {
     return { x: clientX - r.left, y: clientY - r.top };
   };
 
+  const commitView = (next: { zoom: number; panX: number; panY: number }) => {
+    const host = hostRef.current;
+    const st = useEditor.getState();
+    const r = host?.getBoundingClientRect();
+    if (!st.doc || !r || r.width < 8) {
+      st.setView(next);
+      return;
+    }
+    st.setView(clampView(next, unionFrames(st.doc), r.width, r.height));
+  };
+
   const applyPinch = (a: Pointer, b: Pointer) => {
     const host = hostRef.current!;
     const r = host.getBoundingClientRect();
     const st = useEditor.getState();
-    if (!pinchLast) {
-      pinchLast = {
-        dist: Math.hypot(a.x - b.x, a.y - b.y),
-        zoom: st.zoom,
-        panX: st.panX,
-        panY: st.panY,
-      };
+    if (!pinchRef.current) {
+      pinchRef.current = capturePinch({ x: a.x, y: a.y }, { x: b.x, y: b.y }, st);
       return;
     }
-    st.setView(pinchView(pinchLast, { x: a.x, y: a.y }, { x: b.x, y: b.y }, r));
+    commitView(pinchView(pinchRef.current, { x: a.x, y: a.y }, { x: b.x, y: b.y }, r));
     gesture.current = { kind: "pinch" };
   };
 
@@ -393,7 +412,7 @@ export function CanvasStage() {
     const st = useEditor.getState();
     const p = localOf(e.clientX, e.clientY);
     const factor = e.deltaY > 0 ? 0.92 : 1.08;
-    st.setView(zoomAt(p, st, st.zoom * factor));
+    commitView(zoomAt(p, st, st.zoom * factor));
   };
 
   const onPointerDown = (e: PE<HTMLCanvasElement>) => {
@@ -410,7 +429,7 @@ export function CanvasStage() {
       overlayMap.current = null;
       draft.current = null;
       clearHold();
-      pinchLast = null;
+      pinchRef.current = null;
       gesture.current = { kind: "pinch" };
       if (shouldCancelDrawForPinch(pointers.current.size, true)) paint();
       return;
@@ -428,9 +447,10 @@ export function CanvasStage() {
 
     if (st.tool === "move" && st.selectedIds.length) {
       const selected = st.selectedIds.map((id) => findObj(live, id)).filter((o): o is VecObj => !!o && !o.locked);
+      const pk = pointerKind(e);
       if (selected.length === 1) {
         const obj = selected[0]!;
-        const h = hitHandle(obj, raw, st.zoom);
+        const h = hitHandle(obj, raw, st.zoom, pk);
         if (h === "rotate") {
           st.checkpoint("旋轉");
           const origin = objCenter(obj);
@@ -456,7 +476,7 @@ export function CanvasStage() {
         }
       } else if (selected.length > 1) {
         const box = unionBounds(selected.map(objWorldBounds));
-        const h = hitBoundsHandle(box, raw, st.zoom);
+        const h = hitBoundsHandle(box, raw, st.zoom, pk);
         if (h === "rotate") {
           st.checkpoint("旋轉");
           const origin = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
@@ -512,9 +532,9 @@ export function CanvasStage() {
               gesture.current = { kind: "idle" };
               return;
             }
-            lastLabelTap.current = { id: f.id, t: now };
+            lastLabelTap.current = { id: f.id, t: now, x: e.clientX, y: e.clientY };
             st.selectArtboard(f.id);
-            gesture.current = { kind: "artboard", id: f.id, last: w, moved: false };
+            gesture.current = { kind: "artboard", id: f.id, last: raw, moved: false, startClient: { x: e.clientX, y: e.clientY }, pointerType: e.pointerType };
             return;
           }
         }
@@ -532,22 +552,15 @@ export function CanvasStage() {
       }
       const hit = hitTestDoc(live, raw, st.zoom);
       if (hit) {
-        const ids = e.shiftKey
-          ? [...new Set([...st.selectedIds, hit.obj.id])]
-          : st.selectedIds.includes(hit.obj.id)
-            ? st.selectedIds
-            : [hit.obj.id];
-        st.select(ids);
-        if (hit.obj.type === "text" && !e.shiftKey) {
-          const now = performance.now();
-          const prev = lastObjTap.current;
-          if (prev && prev.id === hit.obj.id && now - prev.t < 420) {
-            lastObjTap.current = null;
-            st.setEditingText(hit.obj.id);
-            gesture.current = { kind: "idle" };
-            return;
-          }
-          lastObjTap.current = { id: hit.obj.id, t: now };
+        if (e.shiftKey) {
+          st.select([hit.obj.id], true);
+        } else if (!st.selectedIds.includes(hit.obj.id)) {
+          st.select([hit.obj.id]);
+        }
+        const ids = useEditor.getState().selectedIds;
+        if (!ids.length) {
+          gesture.current = { kind: "idle" };
+          return;
         }
         if (hit.obj.locked) {
           gesture.current = { kind: "idle" };
@@ -555,25 +568,41 @@ export function CanvasStage() {
         }
         const nowDoc = useEditor.getState().doc!;
         const originals = ids.map((id) => findObj(nowDoc, id)).filter((o): o is VecObj => !!o && !o.locked);
-        gesture.current = { kind: "move", ids: originals.map((o) => o.id), origin: raw, originals, copied: false };
+        gesture.current = {
+          kind: "move",
+          ids: originals.map((o) => o.id),
+          origin: raw,
+          originals,
+          copied: false,
+          startClient: { x: e.clientX, y: e.clientY },
+          pointerType: e.pointerType,
+        };
         holdOrigin.current = { x: e.clientX, y: e.clientY };
         hold.current = setTimeout(() => {
           hold.current = null;
+          if (gesture.current.kind !== "move" || gesture.current.copied) return;
           setMenu({ x: e.clientX, y: e.clientY, ids });
+          overlayMap.current = null;
+          measureRef.current = null;
           gesture.current = { kind: "idle" };
-          pointers.current.delete(e.pointerId);
-        }, 420);
+        }, HOLD_MS);
       } else {
         const ab = live.artboards?.find((a) => raw.x >= a.x && raw.y >= a.y && raw.x <= a.x + a.width && raw.y <= a.y + a.height);
         if (ab) st.selectArtboard(ab.id);
         else st.select([]);
-        gesture.current = { kind: "shape", start: raw };
+        gesture.current = { kind: "shape", start: raw, startClient: { x: e.clientX, y: e.clientY }, pointerType: e.pointerType };
         draft.current = { kind: "marquee", x: raw.x, y: raw.y, width: 0, height: 0 };
       }
       return;
     }
 
     if (st.tool === "text") {
+      const existing = hitTestDoc(live, raw, st.zoom);
+      if (existing?.obj.type === "text" && !existing.obj.locked) {
+        st.select([existing.obj.id]);
+        st.setEditingText(existing.obj.id);
+        return;
+      }
       const obj = makeText({ x: w.x, y: w.y, text: "文字", fontSize: st.fontSize, fontWeight: st.fontWeight, fontFamily: st.fontFamily, fill: st.fill.kind === "none" ? solid("#161618") : st.fill, width: 240 });
       st.addObject(obj);
       st.setEditingText(obj.id);
@@ -581,12 +610,24 @@ export function CanvasStage() {
     }
 
     if (st.tool === "fill") {
+      const layerId = live.layers.find((l) => l.kind === "pixel" && l.visible)?.id ?? st.activeLayerId;
+      const t = pixelPaintTarget(live, layerId || "px", w, st.selectedArtboardId);
+      const board = live.artboards?.find((a) => a.id === t.artboardId) ?? null;
+      const source = sourceOfArtboard(live, board);
+      if (source?.mode === "snapshot") {
+        const sampled = samplePixelColor(t.key, t.local.x, t.local.y);
+        if (sampled) {
+          st.setFill(solid(sampled));
+          toast.message(`已取色 ${sampled}`);
+          return;
+        }
+      }
       if (st.persona === "pixel") {
-        const layerId = st.ensurePixelLayer();
-        const t = pixelPaintTarget(live, layerId, w, st.selectedArtboardId);
+        const ensured = st.ensurePixelLayer();
+        const target = pixelPaintTarget(live, ensured, w, st.selectedArtboardId);
         const color = fillColor(st.fill);
         st.checkpoint("填色", true);
-        floodFill(t.key, t.width, t.height, t.local.x, t.local.y, color, st.fill.kind === "solid" ? st.fill.opacity : 1);
+        floodFill(target.key, target.width, target.height, target.local.x, target.local.y, color, st.fill.kind === "solid" ? st.fill.opacity : 1);
         st.markDirty();
         return;
       }
@@ -632,8 +673,19 @@ export function CanvasStage() {
     }
 
     if (st.tool === "crop") {
-      toast.message("裁切尚未支援");
-      gesture.current = { kind: "idle" };
+      const hit = hitTestDoc(live, raw, st.zoom);
+      const selected = st.selectedIds[0] ? findObj(live, st.selectedIds[0]) : null;
+      const img =
+        hit?.obj.type === "image" ? hit.obj : selected?.type === "image" ? selected : null;
+      if (!img || img.type !== "image") {
+        toast.message("選一張圖片後再裁切。裁切只改檢視範圍，可還原。");
+        gesture.current = { kind: "idle" };
+        return;
+      }
+      if (!st.selectedIds.includes(img.id)) st.select([img.id]);
+      gesture.current = { kind: "crop", id: img.id, start: w, startClient: { x: e.clientX, y: e.clientY }, pointerType: e.pointerType };
+      draft.current = { kind: "marquee", x: w.x, y: w.y, width: 0, height: 0 };
+      paint();
       return;
     }
 
@@ -645,7 +697,7 @@ export function CanvasStage() {
     }
 
     if (st.tool === "rect" || st.tool === "ellipse" || st.tool === "polygon" || st.tool === "star" || st.tool === "line" || st.tool === "marquee" || st.tool === "slice") {
-      gesture.current = { kind: "shape", start: w };
+      gesture.current = { kind: "shape", start: w, startClient: { x: e.clientX, y: e.clientY }, pointerType: e.pointerType };
       draft.current = shapeDraft(st.tool, w, w, mods.constrain, mods.center, st.polygonSides, st.rectCorner);
       paint();
     }
@@ -654,7 +706,7 @@ export function CanvasStage() {
   const onPointerMove = (e: PE<HTMLCanvasElement>) => {
     if (!pointers.current.has(e.pointerId)) return;
     if (hold.current && holdOrigin.current) {
-      if (Math.hypot(e.clientX - holdOrigin.current.x, e.clientY - holdOrigin.current.y) > 8) clearHold();
+      if (movedPastThreshold(holdOrigin.current, { x: e.clientX, y: e.clientY }, e.pointerType)) clearHold();
     }
     pointers.current.set(e.pointerId, { id: e.pointerId, x: e.clientX, y: e.clientY });
     const pts = [...pointers.current.values()];
@@ -671,17 +723,21 @@ export function CanvasStage() {
     const g = gesture.current;
 
     if (g.kind === "pan") {
-      st.setView({ panX: st.panX + e.clientX - g.last.x, panY: st.panY + e.clientY - g.last.y });
+      commitView({
+        zoom: st.zoom,
+        panX: st.panX + e.clientX - g.last.x,
+        panY: st.panY + e.clientY - g.last.y,
+      });
       gesture.current = { kind: "pan", last: { x: e.clientX, y: e.clientY } };
       return;
     }
     if (g.kind === "artboard") {
+      if (!g.moved && !movedPastThreshold(g.startClient, { x: e.clientX, y: e.clientY }, g.pointerType)) return;
       const dx = raw.x - g.last.x;
       const dy = raw.y - g.last.y;
-      if (!g.moved && Math.hypot(dx, dy) * st.zoom < 4) return;
       if (!g.moved) st.checkpoint("移動畫板");
       st.patchArtboardLive(g.id, dx, dy);
-      gesture.current = { kind: "artboard", id: g.id, last: raw, moved: true };
+      gesture.current = { kind: "artboard", id: g.id, last: raw, moved: true, startClient: g.startClient, pointerType: g.pointerType };
       return;
     }
     if (g.kind === "ab-resize") {
@@ -694,6 +750,8 @@ export function CanvasStage() {
       const originals = g.originals;
       let copied = g.copied;
       if (!copied) {
+        if (!movedPastThreshold(g.startClient, { x: e.clientX, y: e.clientY }, g.pointerType)) return;
+        clearHold();
         st.checkpoint("移動");
         copied = true;
         gesture.current = { ...g, copied: true };
@@ -720,6 +778,8 @@ export function CanvasStage() {
         const src = byId.get(o.id);
         return src ? translateObj(src, dx, dy) : o;
       };
+      const u = unionBounds(originals.map((o) => objWorldBounds(translateObj(o, dx, dy))));
+      measureRef.current = { kind: "delta", dx, dy, at: { x: u.x + u.width / 2, y: u.y + u.height } };
       paint();
       return;
     }
@@ -731,12 +791,47 @@ export function CanvasStage() {
           start.rotation && g.handle !== "start" && g.handle !== "end"
             ? rotatePt(w, objCenter(start), (-start.rotation * Math.PI) / 180)
             : w;
-        const next = resizeObj(start, g.handle, local, mods.constrain, mods.center);
+        const keep = keepRatioFor(start, mods.constrain);
+        const next = resizeObj(start, g.handle, local, keep, mods.center);
         overlayMap.current = (o) => (o.id === start.id ? next : o);
+        let box = objWorldBounds(next);
+        if (st.snapOn && !mods.nosnap && !start.rotation) {
+          const snapped = snapResizedBounds(box, g.handle, live, st.zoom, [start.id]);
+          if (snapped.guides.length) {
+            overlayMap.current = (o) => (o.id === start.id ? resizeObj(start, g.handle, {
+              x: g.handle.includes("w") ? snapped.bounds.x : snapped.bounds.x + snapped.bounds.width,
+              y: g.handle.includes("n") ? snapped.bounds.y : snapped.bounds.y + snapped.bounds.height,
+            }, keep, mods.center) : o);
+            box = snapped.bounds;
+            guidesRef.current = snapped.guides;
+          }
+        }
+        measureRef.current = { kind: "size", width: box.width, height: box.height, at: { x: box.x + box.width / 2, y: box.y + box.height } };
       } else {
-        const nexts = scaleManyFromHandle(g.starts, g.box, g.handle, w, mods.constrain, mods.center);
+        const keep = g.starts.every((o) => o.type === "image") ? !mods.constrain : mods.constrain;
+        let nexts = scaleManyFromHandle(g.starts, g.box, g.handle, w, keep, mods.center);
+        let box = unionBounds(nexts.map(objWorldBounds));
+        if (st.snapOn && !mods.nosnap) {
+          const snapped = snapResizedBounds(box, g.handle, live, st.zoom, g.ids);
+          if (snapped.guides.length) {
+            nexts = scaleManyFromHandle(
+              g.starts,
+              g.box,
+              g.handle,
+              {
+                x: g.handle.includes("w") ? snapped.bounds.x : snapped.bounds.x + snapped.bounds.width,
+                y: g.handle.includes("n") ? snapped.bounds.y : snapped.bounds.y + snapped.bounds.height,
+              },
+              keep,
+              mods.center,
+            );
+            box = snapped.bounds;
+            guidesRef.current = snapped.guides;
+          }
+        }
         const byId = new Map(nexts.map((o) => [o.id, o]));
         overlayMap.current = (o) => byId.get(o.id) ?? o;
+        measureRef.current = { kind: "size", width: box.width, height: box.height, at: { x: box.x + box.width / 2, y: box.y + box.height } };
       }
       paint();
       return;
@@ -754,10 +849,12 @@ export function CanvasStage() {
         const byId = new Map(g.starts.map((o) => [o.id, rotateObjAround(o, g.origin, ang)]));
         overlayMap.current = (o) => byId.get(o.id) ?? o;
       }
+      measureRef.current = { kind: "angle", deg: (g.starts[0]?.rotation ?? 0) + ang, at: g.origin };
       paint();
       return;
     }
     if (g.kind === "shape") {
+      if (!movedPastThreshold(g.startClient, { x: e.clientX, y: e.clientY }, g.pointerType)) return;
       const marquee = st.tool === "move" || st.tool === "marquee";
       draft.current = shapeDraft(
         st.tool,
@@ -768,6 +865,17 @@ export function CanvasStage() {
         st.polygonSides,
         st.rectCorner,
       );
+      const d = draft.current;
+      if (d && "width" in d) {
+        measureRef.current = { kind: "size", width: d.width, height: d.height, at: { x: d.x + d.width / 2, y: d.y + d.height } };
+      } else if (d && d.kind === "line") {
+        measureRef.current = {
+          kind: "size",
+          width: Math.abs(d.x2 - d.x),
+          height: Math.abs(d.y2 - d.y),
+          at: { x: (d.x + d.x2) / 2, y: Math.max(d.y, d.y2) },
+        };
+      }
       paint();
       return;
     }
@@ -804,6 +912,23 @@ export function CanvasStage() {
       paint();
       return;
     }
+    if (g.kind === "crop") {
+      const img = findObj(live, g.id);
+      if (!img || img.type !== "image") return;
+      const x = Math.min(g.start.x, w.x);
+      const y = Math.min(g.start.y, w.y);
+      let width = Math.abs(w.x - g.start.x);
+      let height = Math.abs(w.y - g.start.y);
+      if (mods.constrain) {
+        const s = Math.min(width, height);
+        width = s;
+        height = s;
+      }
+      const hit = intersectBounds({ x, y, width, height }, objBounds(img));
+      draft.current = hit ? { kind: "marquee", ...hit } : { kind: "marquee", x, y, width, height };
+      paint();
+      return;
+    }
     if (g.kind === "node") {
       const obj = findObj(live, g.id);
       if (obj?.type === "path" && g.index < 0) {
@@ -835,14 +960,15 @@ export function CanvasStage() {
     pointers.current.delete(e.pointerId);
     clearHold();
     if (pointers.current.size < 2 && gesture.current.kind === "pinch") {
-      pinchLast = null;
+      pinchRef.current = null;
       gesture.current = { kind: "idle" };
       return;
     }
     const st = useEditor.getState();
     const g = gesture.current;
     const d = draft.current;
-    if (overlayMap.current && st.doc) {
+    const tap: TapStamp = { id: "", t: performance.now(), x: e.clientX, y: e.clientY };
+    if (overlayMap.current && st.doc && !(g.kind === "move" && !g.copied)) {
       const map = overlayMap.current;
       overlayMap.current = null;
       st.patchLive(map);
@@ -850,14 +976,29 @@ export function CanvasStage() {
     if (g.kind === "shape" && d) {
       if (d.kind === "marquee") {
         if (!marqueeTooSmall(d, st.zoom) && st.doc) {
-          const extra = objectsInRect(st.doc, d);
+          const extra = objectsInRect(st.doc, d, d.mode ?? "intersect");
           st.select(liveMods().constrain ? [...new Set([...st.selectedIds, ...extra])] : extra);
+        } else {
+          tap.id = "__empty__";
+          if (isDoubleTap(lastEmptyTap.current, tap, e.pointerType)) {
+            lastEmptyTap.current = null;
+            fitCanvas(phone);
+          } else {
+            lastEmptyTap.current = tap;
+          }
         }
       } else commitDraft(st.doc, d, st);
     }
     if (g.kind === "lasso" && g.points.length > 2 && st.doc) {
       const extra = objectsInPolygon(st.doc, g.points);
       st.select(liveMods().constrain ? [...new Set([...st.selectedIds, ...extra])] : extra);
+    }
+    if (g.kind === "crop" && d?.kind === "marquee" && st.doc) {
+      const img = findObj(st.doc, g.id);
+      if (img?.type === "image" && !marqueeTooSmall(d, st.zoom)) {
+        const local = cropFromBox(objBounds(img), d);
+        st.dispatch({ op: "updateObject", id: img.id, patch: { crop: composeCrop(img.crop, local) } }, "canvas");
+      }
     }
     if (g.kind === "pencil" && g.points.length > 1) {
       const first = g.points[0]!;
@@ -873,11 +1014,22 @@ export function CanvasStage() {
         const live = useEditor.getState();
         if (live.doc && hasArtboards(live.doc)) live.patchLive((o) => (g.ids.includes(o.id) ? rehomeObject(o, live.doc!) : o));
         live.markDirty();
+      } else {
+        const id = g.ids[0] ?? "";
+        const obj = id && st.doc ? findObj(st.doc, id) : null;
+        tap.id = id;
+        if (obj?.type === "text" && isDoubleTap(lastObjTap.current, tap, e.pointerType)) {
+          lastObjTap.current = null;
+          st.setEditingText(obj.id);
+        } else if (id) {
+          lastObjTap.current = tap;
+        }
       }
     }
     if (g.kind === "artboard" && g.moved) st.markDirty();
-    if (g.kind === "ab-resize" || g.kind === "paint" || g.kind === "resize" || g.kind === "rotate" || g.kind === "node" || g.kind === "gradient") st.markDirty();
+    if (g.kind === "ab-resize" || g.kind === "paint" || g.kind === "resize" || g.kind === "rotate" || g.kind === "node" || g.kind === "gradient" || g.kind === "crop") st.markDirty();
     guidesRef.current = [];
+    measureRef.current = null;
     st.setSnapGuides([]);
     overlayMap.current = null;
     draft.current = null;
@@ -890,7 +1042,25 @@ export function CanvasStage() {
   const waiting = status === "loading" || !doc;
 
   return (
-    <div ref={hostRef} data-canvas-host data-testid="canvas-stage" className="relative min-h-0 flex-1 touch-none bg-paste">
+    <div
+      ref={hostRef}
+      data-canvas-host
+      data-testid="canvas-stage"
+      className="relative min-h-0 flex-1 touch-none bg-paste"
+      onDragOver={(e) => {
+        if ([...e.dataTransfer.items].some((it) => it.kind === "file")) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        const files = [...e.dataTransfer.files];
+        if (!files.length) return;
+        const at = worldOf(e.clientX, e.clientY);
+        void useEditor.getState().importImages(files, at, "drop");
+      }}
+    >
       <canvas
         ref={canvasRef}
         data-testid="canvas"
@@ -900,6 +1070,7 @@ export function CanvasStage() {
         onPointerMove={waiting ? undefined : onPointerMove}
         onPointerUp={waiting ? undefined : onPointerUp}
         onPointerCancel={waiting ? undefined : onPointerUp}
+        onLostPointerCapture={waiting ? undefined : onPointerUp}
         onContextMenu={(e) => e.preventDefault()}
       />
       {waiting ? (
@@ -928,34 +1099,87 @@ export function CanvasStage() {
         />
       ) : null}
       {editing && editing.type === "text" ? (
-        <textarea
-          autoFocus
-          defaultValue={editing.text}
-          onFocus={(e) => e.currentTarget.scrollIntoView({ block: "center", behavior: "smooth" })}
-          className="absolute resize-none bg-transparent p-0 text-ink outline-none"
-          style={{
-            left: editing.x * zoom + panX,
-            top: editing.y * zoom + panY,
-            width: Math.max(80, editing.width * zoom),
-            height: Math.max(32, editing.fontSize * editing.lineHeight * 2 * zoom),
-            fontFamily: editing.fontFamily,
-            fontSize: editing.fontSize * zoom,
-            fontWeight: editing.fontWeight,
-            lineHeight: editing.lineHeight,
-            color: editing.fill.kind === "solid" ? editing.fill.color : "#161618",
-          }}
-          onBlur={(e) => {
-            const text = e.target.value;
-            useEditor.getState().updateObjects("文字", (o) => (o.id === editing.id && o.type === "text" ? { ...o, text } : o));
-            useEditor.getState().setEditingText(null);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") (e.target as HTMLTextAreaElement).blur();
-          }}
-        />
+        <TextEditOverlay obj={editing} zoom={zoom} panX={panX} panY={panY} />
       ) : null}
       {menu ? <ObjectMenu x={menu.x} y={menu.y} ids={menu.ids} onClose={() => setMenu(null)} /> : null}
       {!waiting && !preview ? <SiteOverlay /> : null}
+    </div>
+  );
+}
+
+function TextEditOverlay({ obj, zoom, panX, panY }: { obj: TextObj; zoom: number; panX: number; panY: number }) {
+  const [draft, setDraft] = useState(obj.text);
+  const auto = isAutoHeight(obj);
+  const live = layoutTextObj({ ...obj, text: draft });
+  const height = (auto ? live.height : Math.max(obj.fontSize, obj.height ?? live.height)) * zoom;
+  const color = obj.fill.kind === "solid" ? obj.fill.color : "#161618";
+  const box = obj.boxFill?.kind === "solid" ? obj.boxFill.color : "transparent";
+  const padLeft = obj.list && obj.list !== "none" ? obj.fontSize * 0.15 * zoom : 0;
+
+  // Keep local draft while this overlay is mounted so store paints do not steal the caret.
+  useEffect(() => {
+    setDraft(obj.text);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [obj.id]);
+
+  const commit = (text: string) => {
+    const st = useEditor.getState();
+    if (text !== obj.text) st.dispatch({ op: "updateText", id: obj.id, text }, "canvas");
+    st.setEditingText(null);
+  };
+
+  return (
+    <div className="pointer-events-none absolute inset-0 z-[2]">
+      <textarea
+        autoFocus
+        data-testid="text-editor"
+        aria-label="編輯文字"
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        className="pointer-events-auto absolute resize-none overflow-hidden bg-transparent p-0 text-ink outline-none"
+        style={{
+          left: obj.x * zoom + panX,
+          top: obj.y * zoom + panY,
+          width: Math.max(48, obj.width * zoom),
+          height: Math.max(obj.fontSize * zoom, height),
+          fontFamily: `${obj.fontFamily}, "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif`,
+          fontSize: obj.fontSize * zoom,
+          fontWeight: obj.fontWeight,
+          lineHeight: obj.lineHeight,
+          letterSpacing: `${obj.letterSpacing * zoom}px`,
+          textAlign: obj.align,
+          color,
+          background: box,
+          caretColor: color,
+          whiteSpace: "pre-wrap",
+          overflowWrap: "anywhere",
+          wordBreak: "break-word",
+          paddingLeft: padLeft,
+          touchAction: "manipulation",
+          userSelect: "text",
+          WebkitUserSelect: "text",
+        }}
+        onFocus={(e) => {
+          if (obj.text === "文字" || obj.text === "") e.currentTarget.select();
+        }}
+        onBlur={(e) => commit(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            commit(draft);
+          }
+          e.stopPropagation();
+        }}
+      />
+      {live.overflow ? (
+        <div
+          className="pointer-events-none absolute rounded-sm bg-danger px-1.5 py-0.5 font-mono text-micro text-danger-fg"
+          style={{ left: obj.x * zoom + panX, top: obj.y * zoom + panY + height + 4 }}
+        >
+          溢位
+        </div>
+      ) : null}
     </div>
   );
 }

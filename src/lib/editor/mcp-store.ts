@@ -70,6 +70,7 @@ type McpState = {
   busy: boolean;
   error: string | null;
   hydrated: boolean;
+  callGeneration: number;
   hydrate: () => Promise<void>;
   select: (id: string | null) => void;
   addServer: (name: string, url: string, token?: string) => Promise<boolean>;
@@ -82,6 +83,8 @@ type McpState = {
   confirmCall: () => Promise<boolean>;
   readResource: (id: string, uri: string) => Promise<boolean>;
   applyPatch: (patch: McpDesignPatch) => boolean;
+  stopSession: () => void;
+  clearTranscript: () => void;
 };
 
 export const useMcp = create<McpState>((set, get) => ({
@@ -94,6 +97,7 @@ export const useMcp = create<McpState>((set, get) => ({
   busy: false,
   error: null,
   hydrated: false,
+  callGeneration: 0,
 
   hydrate: async () => {
     if (get().busy) return;
@@ -193,9 +197,11 @@ export const useMcp = create<McpState>((set, get) => ({
   },
 
   prepareCall: async (id, name, args) => {
+    const gen = get().callGeneration;
     set({ busy: true, error: null });
     try {
       const res = await previewMcpTool({ data: { id, name, args, pageOrigin: pageOrigin() } });
+      if (get().callGeneration !== gen) return false;
       if (!res.ok) {
         set({ busy: false, error: res.error });
         return false;
@@ -203,16 +209,18 @@ export const useMcp = create<McpState>((set, get) => ({
       set({ busy: false, pending: res.preview });
       return true;
     } catch (e) {
+      if (get().callGeneration !== gen) return false;
       set({ busy: false, error: e instanceof Error ? e.message : "無法預覽工具" });
       return false;
     }
   },
 
-  cancelCall: () => set({ pending: null }),
+  cancelCall: () => set({ pending: null, busy: false }),
 
   confirmCall: async () => {
     const pending = get().pending;
     if (!pending) return false;
+    const gen = get().callGeneration;
     set({ busy: true, error: null });
     try {
       const res = await callMcpTool({
@@ -224,7 +232,9 @@ export const useMcp = create<McpState>((set, get) => ({
           pageOrigin: pageOrigin(),
         },
       });
+      if (get().callGeneration !== gen) return false;
       const logs = await listMcpLogs({ data: {} });
+      if (get().callGeneration !== gen) return false;
       if (!res.ok) {
         set({ busy: false, error: res.error, logs, pending: null });
         return false;
@@ -236,21 +246,29 @@ export const useMcp = create<McpState>((set, get) => ({
         servers: merge(res.connection, s.servers),
         logs,
       }));
+      if (get().callGeneration !== gen) {
+        useEditor.getState().rejectProposal();
+        return false;
+      }
       if (res.patch.verified && res.patch.commands.length) {
         get().applyPatch(res.patch);
       }
       return true;
     } catch (e) {
+      if (get().callGeneration !== gen) return false;
       set({ busy: false, pending: null, error: e instanceof Error ? e.message : "執行失敗" });
       return false;
     }
   },
 
   readResource: async (id, uri) => {
+    const gen = get().callGeneration;
     set({ busy: true, error: null });
     try {
       const res = await readMcpResource({ data: { id, uri, pageOrigin: pageOrigin() } });
+      if (get().callGeneration !== gen) return false;
       const logs = await listMcpLogs({ data: {} });
+      if (get().callGeneration !== gen) return false;
       if (!res.ok) {
         set({ busy: false, error: res.error, logs });
         return false;
@@ -258,14 +276,17 @@ export const useMcp = create<McpState>((set, get) => ({
       set((s) => ({ busy: false, lastResource: res.resource, logs, servers: merge(res.connection, s.servers) }));
       return true;
     } catch (e) {
+      if (get().callGeneration !== gen) return false;
       set({ busy: false, error: e instanceof Error ? e.message : "讀取失敗" });
       return false;
     }
   },
 
   applyPatch: (patch) => {
+    const gen = get().callGeneration;
     if (!patch.verified) return false;
     if (!patch.commands.length) return false;
+    if (get().lastPatch !== patch) return false;
     for (const cmd of patch.commands) {
       const parsed = parseCommand(cmd);
       if (!parsed.ok) {
@@ -273,6 +294,7 @@ export const useMcp = create<McpState>((set, get) => ({
         return false;
       }
     }
+    if (get().callGeneration !== gen) return false;
     const result = useEditor.getState().dispatch(
       {
         op: "proposeChanges",
@@ -282,11 +304,30 @@ export const useMcp = create<McpState>((set, get) => ({
       },
       "mcp",
     );
+    if (get().callGeneration !== gen) {
+      useEditor.getState().rejectProposal();
+      return false;
+    }
     if (!result.ok) {
       set({ error: result.error?.message ?? "無法建立預覽" });
       return false;
     }
     return true;
+  },
+  stopSession: () => {
+    set((s) => ({
+      callGeneration: s.callGeneration + 1,
+      pending: null,
+      lastPatch: null,
+      lastResource: null,
+      busy: false,
+      error: null,
+    }));
+    useEditor.getState().abortPending();
+  },
+  clearTranscript: () => {
+    get().stopSession();
+    set({ logs: [], lastPatch: null, lastResource: null, error: null });
   },
 }));
 

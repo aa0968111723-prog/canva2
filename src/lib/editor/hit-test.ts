@@ -23,15 +23,19 @@ function localPoint(obj: VecObj, world: Pt): Pt {
   return rotatePt(world, c, (-obj.rotation * Math.PI) / 180);
 }
 
-export function handleHitRadius(obj: VecObj, zoom: number) {
+export function handleHitRadius(obj: VecObj, zoom: number, pointer: "fine" | "coarse" = "fine") {
   const b = objBounds(obj);
   const shortest = Math.min(Math.abs(b.width) || 1, Math.abs(b.height) || 1);
-  return Math.min(8 / zoom, Math.max(3 / zoom, shortest * 0.16));
+  const css = pointer === "coarse" ? 18 : 8;
+  const minCss = pointer === "coarse" ? 10 : 3;
+  return Math.min(css / zoom, Math.max(minCss / zoom, shortest * 0.16));
 }
 
-export function boundsHandleHitRadius(b: Bounds, zoom: number) {
+export function boundsHandleHitRadius(b: Bounds, zoom: number, pointer: "fine" | "coarse" = "fine") {
   const shortest = Math.min(Math.abs(b.width) || 1, Math.abs(b.height) || 1);
-  return Math.min(8 / zoom, Math.max(3 / zoom, shortest * 0.16));
+  const css = pointer === "coarse" ? 18 : 8;
+  const minCss = pointer === "coarse" ? 10 : 3;
+  return Math.min(css / zoom, Math.max(minCss / zoom, shortest * 0.16));
 }
 
 function inflate(b: Bounds, p: number): Bounds {
@@ -100,15 +104,15 @@ function closestHandle(handles: { name: HandleName; pt: Pt }[], world: Pt, radiu
   return best?.name ?? null;
 }
 
-export function hitHandle(obj: VecObj, world: Pt, zoom: number): Handle | null {
-  const named = closestHandle(selectionHandles(obj, zoom), world, handleHitRadius(obj, zoom));
+export function hitHandle(obj: VecObj, world: Pt, zoom: number, pointer: "fine" | "coarse" = "fine"): Handle | null {
+  const named = closestHandle(selectionHandles(obj, zoom), world, handleHitRadius(obj, zoom, pointer));
   if (named) return named;
   if (hitObject(obj, world, zoom, { includeLocked: true })) return "body";
   return null;
 }
 
-export function hitBoundsHandle(b: Bounds, world: Pt, zoom: number): HandleName | null {
-  return closestHandle(boundsHandles(b, zoom), world, boundsHandleHitRadius(b, zoom));
+export function hitBoundsHandle(b: Bounds, world: Pt, zoom: number, pointer: "fine" | "coarse" = "fine"): HandleName | null {
+  return closestHandle(boundsHandles(b, zoom), world, boundsHandleHitRadius(b, zoom, pointer));
 }
 
 export function hitPathNode(obj: PathObj, world: Pt, zoom: number): number {

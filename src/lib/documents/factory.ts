@@ -4,6 +4,7 @@ import {
   DEFAULT_STROKE,
   type Fill,
   type FolioDoc,
+  type ImageObj,
   type Layer,
   type Stroke,
   type VecObj,
@@ -14,6 +15,7 @@ import { presetToPixels, type SizePreset } from "@/lib/documents/presets";
 import { makeArtboard } from "@/lib/documents/artboards";
 import { defaultSystemTokens } from "@/lib/design/tokens";
 import { defaultSystemStyles } from "@/lib/design/styles";
+import { remapAssetIds } from "@/lib/design/assets";
 
 export function solid(color: string, opacity = 1): Fill {
   return { kind: "solid", color, opacity };
@@ -119,6 +121,21 @@ export function makeText(
     width: p.width ?? 240,
     lineHeight: p.lineHeight ?? 1.2,
     letterSpacing: p.letterSpacing ?? 0,
+    ...p,
+  };
+}
+
+export function makeImage(
+  p: Partial<ImageObj> & { x: number; y: number; width: number; height: number; assetId: string },
+): ImageObj {
+  return {
+    id: p.id ?? uid(),
+    name: p.name ?? "圖片",
+    type: "image",
+    ...base,
+    fill: p.fill ?? noneFill(),
+    stroke: p.stroke ?? noStroke(),
+    corner: p.corner ?? 0,
     ...p,
   };
 }
@@ -237,6 +254,21 @@ export function cloneDoc(doc: FolioDoc, name?: string): FolioDoc {
       copy.artboards = copy.artboards.map((a) => ({
         ...a,
         sourceId: a.sourceId ? (sourceMap.get(a.sourceId) ?? a.sourceId) : a.sourceId,
+      }));
+    }
+  }
+  if (copy.assets?.length) {
+    const assetMap = new Map<string, string>();
+    copy.assets = copy.assets.map((a) => {
+      const nid = uid();
+      assetMap.set(a.id, nid);
+      return { ...a, id: nid };
+    });
+    copy.layers = copy.layers.map((l) => ({ ...l, objects: remapAssetIds(l.objects, assetMap) }));
+    if (copy.components?.length) {
+      copy.components = copy.components.map((c) => ({
+        ...c,
+        variants: c.variants.map((v) => ({ ...v, objects: remapAssetIds(v.objects, assetMap) })),
       }));
     }
   }

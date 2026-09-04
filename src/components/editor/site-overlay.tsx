@@ -128,9 +128,9 @@ function SiteFrame({
   })();
 
   const annotSvg = useMemo(() => {
-    if (!doc || source.mode === "snapshot") return "";
+    if (!doc) return "";
     return artboardOverlaySvg(doc, boardId);
-  }, [doc, boardId, source.mode, doc?.updatedAt]);
+  }, [doc, boardId, doc?.updatedAt]);
 
   const measure = useMemo(() => {
     if (!doc || !selected) return null;
@@ -340,12 +340,25 @@ function SiteFrame({
         </>
       )}
       {showBlock ? (
-        <div className="pointer-events-none absolute inset-0 z-10 flex items-end bg-bg/55 p-3">
+        <div className="absolute inset-0 z-10 flex items-end bg-bg/55 p-3">
           <div className="max-w-full rounded-md bg-surface/95 p-3 text-sm text-fg">
             <p className="font-medium">{frameStateLabel(source.frameStatus?.state ?? "refused")}</p>
             <p className="mt-1 text-2xs leading-relaxed text-muted">
               {source.frameStatus?.reason ?? "iframe 載入逾時或被拒絕。Folio 不會假裝截到跨來源畫面，請改用 Snapshot。"}
             </p>
+            {source.mode !== "snapshot" ? (
+              <button
+                type="button"
+                className="pointer-events-auto mt-2 h-11 rounded-md bg-elevated px-3 text-2xs font-medium"
+                data-testid="site-fallback-snapshot"
+                onClick={() => {
+                  const result = useEditor.getState().updateWebsite(source.id, { mode: "snapshot", interactive: false });
+                  if (!result.ok) return;
+                }}
+              >
+                改用 Snapshot
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}

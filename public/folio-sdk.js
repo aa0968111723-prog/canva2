@@ -163,7 +163,10 @@
     var result;
     if (kind === "preview") result = applyPreview(change);
     else if (kind === "confirm") result = applyConfirm(change);
-    else result = { status: "rejected" };
+    else {
+      applyUndo(change);
+      result = { status: "rejected" };
+    }
     change.phase = result.status === "rejected" ? "rejected" : result.status === "acknowledged" ? "acknowledged" : "preview";
     if (result.reason) change.error = result.reason;
     changes[change.id] = change;

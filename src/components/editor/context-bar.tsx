@@ -7,17 +7,23 @@ import {
   AlignStartHorizontal,
   AlignStartVertical,
   AlignVerticalSpaceAround,
+  ArrowDownToLine,
+  ArrowUpToLine,
   Copy,
   Group,
+  Lock,
   Plus,
+  Scaling,
+  Smartphone,
   Trash2,
   Ungroup,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { exportFrame, hasArtboards } from "@/lib/documents/artboards";
 import { FONT_CHOICES, TOOL_LABEL } from "@/lib/editor/catalog";
 import { runExport } from "@/lib/editor/export-doc";
 import { selectedObjects } from "@/lib/editor/arrange";
+import { sourceOfArtboard, SITE_MODE_META } from "@/lib/site/source";
 import { useEditor } from "@/lib/editor/store";
 import { cn } from "@/lib/utils";
 
@@ -67,8 +73,8 @@ export function ContextBar({ compact }: { compact?: boolean }) {
       {tool === "text" ? <TextBits /> : null}
       {tool === "pen" || tool === "pencil" ? <DrawBits /> : null}
       {tool === "brush" || tool === "pixel-pencil" || tool === "eraser" ? <BrushBits /> : null}
-      {tool === "crop" ? <span className="text-2xs text-muted">裁切尚未支援</span> : null}
-      {tool === "marquee" ? <span className="text-2xs text-muted">拖出方框選取，Shift 加選</span> : null}
+      {tool === "crop" ? <span className="text-2xs text-muted">在圖片上拖出裁切範圍，可還原。Shift 成正方形。圖片縮放預設鎖比例。</span> : null}
+      {tool === "marquee" ? <span className="text-2xs text-muted">向右拖：完全包住；向左拖：碰到即選</span> : null}
       {tool === "lasso" ? <span className="text-2xs text-muted">圈選物件</span> : null}
       {tool === "gradient" || tool === "fill" ? (
         <span className="text-2xs text-muted">在物件上拖曳套用漸層，點一下填色</span>
@@ -82,10 +88,23 @@ function FrameChip() {
   const ab = useEditor((s) => s.selectedArtboardId);
   if (!doc || !hasArtboards(doc)) return null;
   const frame = exportFrame(doc, ab);
+  const board = doc.artboards?.find((a) => a.id === frame.id) ?? null;
+  const source = sourceOfArtboard(doc, board);
   return (
-    <span className="truncate font-mono text-2xs text-muted" data-testid="export-frame">
-      {frame.name} · {Math.round(frame.width)}×{Math.round(frame.height)}
-    </span>
+    <>
+      <span className="truncate font-mono text-2xs text-muted" data-testid="export-frame">
+        {frame.name} · {Math.round(frame.width)}×{Math.round(frame.height)}
+      </span>
+      {source ? (
+        <span
+          className="shrink-0 rounded-sm border border-border px-1.5 py-0.5 font-mono text-micro uppercase tracking-wider text-muted"
+          data-testid="context-site-mode"
+          title={SITE_MODE_META[source.mode].hint}
+        >
+          {SITE_MODE_META[source.mode].short}
+        </span>
+      ) : null}
+    </>
   );
 }
 
@@ -106,50 +125,11 @@ function SelectBits({ compact }: { compact?: boolean }) {
       {persona !== "export" ? <FrameChip /> : null}
       {n ? <span className="text-2xs text-muted">{n} 個物件</span> : null}
       <BindBits />
-      {!n && !board && persona !== "export" ? <span className="text-2xs text-muted">點選或拖曳</span> : null}
+      {!n && !board && persona !== "export" ? <span className="text-2xs text-muted">點選或拖曳框選</span> : null}
+      {n && compact ? <ArrangeMenu n={n} className={hit} /> : null}
+      {n && !compact ? <ArrangeRow n={n} rot={rot} ids={ids} className={hit} /> : null}
       {n ? (
         <>
-          <IconBtn label="左對齊" className={hit} onClick={() => useEditor.getState().alignSelection("left")}>
-            <AlignStartVertical className="size-3.5" />
-          </IconBtn>
-          <IconBtn label="水平置中" className={hit} onClick={() => useEditor.getState().alignSelection("hcenter")}>
-            <AlignCenterVertical className="size-3.5" />
-          </IconBtn>
-          <IconBtn label="右對齊" className={hit} onClick={() => useEditor.getState().alignSelection("right")}>
-            <AlignEndVertical className="size-3.5" />
-          </IconBtn>
-          <IconBtn label="上對齊" className={hit} onClick={() => useEditor.getState().alignSelection("top")}>
-            <AlignStartHorizontal className="size-3.5" />
-          </IconBtn>
-          <IconBtn label="垂直置中" className={hit} onClick={() => useEditor.getState().alignSelection("vcenter")}>
-            <AlignCenterHorizontal className="size-3.5" />
-          </IconBtn>
-          <IconBtn label="下對齊" className={hit} onClick={() => useEditor.getState().alignSelection("bottom")}>
-            <AlignEndHorizontal className="size-3.5" />
-          </IconBtn>
-          <label className="flex shrink-0 items-center gap-1.5">
-            <span className="text-2xs text-subtle">旋轉</span>
-            <input
-              type="number"
-              value={rot}
-              aria-label="旋轉角度"
-              onChange={(e) => {
-                const v = Number(e.target.value) || 0;
-                useEditor.getState().dispatch({ op: "rotateObjects", ids, rotation: v, absolute: true }, "canvas");
-              }}
-              className="h-8 w-12 rounded-sm border border-border bg-elevated px-1 font-mono text-2xs tabular-nums"
-            />
-          </label>
-          {n >= 3 ? (
-            <>
-              <IconBtn label="水平分布" className={hit} onClick={() => useEditor.getState().distributeSelection("h")}>
-                <AlignHorizontalSpaceAround className="size-3.5" />
-              </IconBtn>
-              <IconBtn label="垂直分布" className={hit} onClick={() => useEditor.getState().distributeSelection("v")}>
-                <AlignVerticalSpaceAround className="size-3.5" />
-              </IconBtn>
-            </>
-          ) : null}
           <IconBtn label="複製" className={hit} onClick={() => useEditor.getState().duplicateSelection()}>
             <Copy className="size-3.5" />
           </IconBtn>
@@ -157,10 +137,11 @@ function SelectBits({ compact }: { compact?: boolean }) {
             <IconBtn label="群組" testId="group-selection" className={hit} onClick={() => useEditor.getState().groupSelection()}>
               <Group className="size-3.5" />
             </IconBtn>
-          ) : null}
-          <IconBtn label="解組" testId="ungroup-selection" className={hit} onClick={() => useEditor.getState().ungroupSelection()}>
-            <Ungroup className="size-3.5" />
-          </IconBtn>
+          ) : (
+            <IconBtn label="解組" testId="ungroup-selection" className={hit} onClick={() => useEditor.getState().ungroupSelection()}>
+              <Ungroup className="size-3.5" />
+            </IconBtn>
+          )}
           <IconBtn label="刪除" className={hit} onClick={() => useEditor.getState().deleteSelection()}>
             <Trash2 className="size-3.5" />
           </IconBtn>
@@ -168,6 +149,9 @@ function SelectBits({ compact }: { compact?: boolean }) {
       ) : null}
       {boardOnly ? (
         <>
+          <IconBtn label="切換尺寸" testId="adapt-artboard" className={hit} onClick={() => useEditor.getState().setAdaptOpen(true)}>
+            <Smartphone className="size-3.5" />
+          </IconBtn>
           <IconBtn label="複製畫板" testId="duplicate-artboard" className={hit} onClick={() => useEditor.getState().duplicateArtboard(board.id)}>
             <Copy className="size-3.5" />
           </IconBtn>
@@ -221,6 +205,10 @@ function TextBits() {
   const size = useEditor((s) => s.fontSize);
   const weight = useEditor((s) => s.fontWeight);
   const family = useEditor((s) => s.fontFamily);
+  const ids = useEditor((s) => s.selectedIds);
+  const doc = useEditor((s) => s.doc);
+  const obj = doc && ids[0] ? selectedObjects(doc, ids)[0] : null;
+  const align = obj?.type === "text" ? obj.align : "left";
   return (
     <>
       {FONT_CHOICES.map((f) => (
@@ -234,6 +222,19 @@ function TextBits() {
           {w === 400 ? "Reg" : w === 500 ? "Med" : "Sem"}
         </Chip>
       ))}
+      {obj?.type === "text"
+        ? (
+            [
+              ["left", "左"],
+              ["center", "中"],
+              ["right", "右"],
+            ] as const
+          ).map(([id, lab]) => (
+            <Chip key={id} on={align === id} onClick={() => useEditor.getState().dispatch({ op: "updateText", id: obj.id, align: id }, "canvas")}>
+              {lab}
+            </Chip>
+          ))
+        : null}
       <BindBits />
     </>
   );
@@ -413,6 +414,161 @@ function Chip({ on, onClick, children }: { on?: boolean; onClick: () => void; ch
     >
       {children}
     </button>
+  );
+}
+
+function ArrangeRow({ n, rot, ids, className }: { n: number; rot: number; ids: string[]; className: string }) {
+  return (
+    <>
+      <IconBtn label="左對齊" className={className} onClick={() => useEditor.getState().alignSelection("left")}>
+        <AlignStartVertical className="size-3.5" />
+      </IconBtn>
+      <IconBtn label="水平置中" className={className} onClick={() => useEditor.getState().alignSelection("hcenter")}>
+        <AlignCenterVertical className="size-3.5" />
+      </IconBtn>
+      <IconBtn label="右對齊" className={className} onClick={() => useEditor.getState().alignSelection("right")}>
+        <AlignEndVertical className="size-3.5" />
+      </IconBtn>
+      <IconBtn label="上對齊" className={className} onClick={() => useEditor.getState().alignSelection("top")}>
+        <AlignStartHorizontal className="size-3.5" />
+      </IconBtn>
+      <IconBtn label="垂直置中" className={className} onClick={() => useEditor.getState().alignSelection("vcenter")}>
+        <AlignCenterHorizontal className="size-3.5" />
+      </IconBtn>
+      <IconBtn label="下對齊" className={className} onClick={() => useEditor.getState().alignSelection("bottom")}>
+        <AlignEndHorizontal className="size-3.5" />
+      </IconBtn>
+      {n >= 3 ? (
+        <>
+          <IconBtn label="水平分布" className={className} onClick={() => useEditor.getState().distributeSelection("h")}>
+            <AlignHorizontalSpaceAround className="size-3.5" />
+          </IconBtn>
+          <IconBtn label="垂直分布" className={className} onClick={() => useEditor.getState().distributeSelection("v")}>
+            <AlignVerticalSpaceAround className="size-3.5" />
+          </IconBtn>
+        </>
+      ) : null}
+      {n >= 2 ? (
+        <>
+          <IconBtn label="等寬" className={className} onClick={() => useEditor.getState().matchSizeSelection("w")}>
+            <Scaling className="size-3.5" />
+          </IconBtn>
+          <IconBtn label="等高" className={className} onClick={() => useEditor.getState().matchSizeSelection("h")}>
+            <Scaling className="size-3.5 rotate-90" />
+          </IconBtn>
+        </>
+      ) : null}
+      <IconBtn label="移到最前" className={className} onClick={() => useEditor.getState().bringToFront()}>
+        <ArrowUpToLine className="size-3.5" />
+      </IconBtn>
+      <IconBtn label="移到最後" className={className} onClick={() => useEditor.getState().sendToBack()}>
+        <ArrowDownToLine className="size-3.5" />
+      </IconBtn>
+      <label className="flex shrink-0 items-center gap-1.5">
+        <span className="text-2xs text-subtle">旋轉</span>
+        <input
+          type="number"
+          value={rot}
+          aria-label="旋轉角度"
+          onChange={(e) => {
+            const v = Number(e.target.value) || 0;
+            useEditor.getState().dispatch({ op: "rotateObjects", ids, rotation: v, absolute: true }, "canvas");
+          }}
+          className="h-8 w-12 rounded-sm border border-border bg-elevated px-1 font-mono text-2xs tabular-nums"
+        />
+      </label>
+    </>
+  );
+}
+
+function ArrangeMenu({ n, className }: { n: number; className: string }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    window.addEventListener("pointerdown", onDown);
+    return () => window.removeEventListener("pointerdown", onDown);
+  }, [open]);
+  const run = (fn: () => void) => {
+    fn();
+    setOpen(false);
+  };
+  return (
+    <div ref={ref} className="relative shrink-0">
+      <IconBtn label="排列" testId="arrange-menu" className={className} onClick={() => setOpen((v) => !v)}>
+        <AlignCenterVertical className="size-3.5" />
+      </IconBtn>
+      {open ? (
+        <div
+          role="menu"
+          data-testid="arrange-sheet"
+          className="absolute bottom-12 left-0 z-40 w-44 rounded-lg border border-border bg-elevated p-1 shadow-xl"
+        >
+          <p className="px-2 py-1 text-micro text-subtle">對齊與分布</p>
+          <div className="grid grid-cols-3 gap-0.5 px-1 pb-1">
+            <IconBtn label="左對齊" className="size-11" onClick={() => run(() => useEditor.getState().alignSelection("left"))}>
+              <AlignStartVertical className="size-3.5" />
+            </IconBtn>
+            <IconBtn label="水平置中" className="size-11" onClick={() => run(() => useEditor.getState().alignSelection("hcenter"))}>
+              <AlignCenterVertical className="size-3.5" />
+            </IconBtn>
+            <IconBtn label="右對齊" className="size-11" onClick={() => run(() => useEditor.getState().alignSelection("right"))}>
+              <AlignEndVertical className="size-3.5" />
+            </IconBtn>
+            <IconBtn label="上對齊" className="size-11" onClick={() => run(() => useEditor.getState().alignSelection("top"))}>
+              <AlignStartHorizontal className="size-3.5" />
+            </IconBtn>
+            <IconBtn label="垂直置中" className="size-11" onClick={() => run(() => useEditor.getState().alignSelection("vcenter"))}>
+              <AlignCenterHorizontal className="size-3.5" />
+            </IconBtn>
+            <IconBtn label="下對齊" className="size-11" onClick={() => run(() => useEditor.getState().alignSelection("bottom"))}>
+              <AlignEndHorizontal className="size-3.5" />
+            </IconBtn>
+          </div>
+          {n >= 3 ? (
+            <div className="flex">
+              <IconBtn label="水平分布" className="size-11" onClick={() => run(() => useEditor.getState().distributeSelection("h"))}>
+                <AlignHorizontalSpaceAround className="size-3.5" />
+              </IconBtn>
+              <IconBtn label="垂直分布" className="size-11" onClick={() => run(() => useEditor.getState().distributeSelection("v"))}>
+                <AlignVerticalSpaceAround className="size-3.5" />
+              </IconBtn>
+            </div>
+          ) : null}
+          {n >= 2 ? (
+            <div className="flex">
+              <button type="button" className="flex h-11 flex-1 items-center px-2 text-xs text-fg hover:bg-surface" onClick={() => run(() => useEditor.getState().matchSizeSelection("w"))}>
+                等寬
+              </button>
+              <button type="button" className="flex h-11 flex-1 items-center px-2 text-xs text-fg hover:bg-surface" onClick={() => run(() => useEditor.getState().matchSizeSelection("h"))}>
+                等高
+              </button>
+            </div>
+          ) : null}
+          <button type="button" className="flex h-11 w-full items-center gap-2 px-2 text-xs text-fg hover:bg-surface" onClick={() => run(() => useEditor.getState().bringToFront())}>
+            <ArrowUpToLine className="size-3.5" />
+            移到最前
+          </button>
+          <button type="button" className="flex h-11 w-full items-center gap-2 px-2 text-xs text-fg hover:bg-surface" onClick={() => run(() => useEditor.getState().sendToBack())}>
+            <ArrowDownToLine className="size-3.5" />
+            移到最後
+          </button>
+          <button type="button" className="flex h-11 w-full items-center gap-2 px-2 text-xs text-fg hover:bg-surface" onClick={() => run(() => useEditor.getState().nudgeZ(1))}>
+            上移一層
+          </button>
+          <button type="button" className="flex h-11 w-full items-center gap-2 px-2 text-xs text-fg hover:bg-surface" onClick={() => run(() => useEditor.getState().nudgeZ(-1))}>
+            下移一層
+          </button>
+          <button type="button" className="flex h-11 w-full items-center gap-2 px-2 text-xs text-fg hover:bg-surface" onClick={() => run(() => useEditor.getState().toggleSelectionLock())}>
+            <Lock className="size-3.5" />
+            鎖定
+          </button>
+        </div>
+      ) : null}
+    </div>
   );
 }
 

@@ -6,7 +6,7 @@ import { makeLayer, nextName } from "@/lib/documents/factory";
 import type { ComponentDef, FolioDoc, GroupObj, Layer, VecObj } from "@/lib/documents/types";
 import { applyTokenToObject, bindPalette, mergeSystemTokens, propagateTokenChange, resolveTokenTarget } from "@/lib/design/tokens";
 import { applyTextStyle, mergeSystemStyles, reapplyStyle, styleFromText } from "@/lib/design/styles";
-import { makeInstance, syncInstance, toLocalTree } from "@/lib/design/components";
+import { makeInstance, syncInstance, toLocalTree, withThumbs, captureInstanceVariant, detachInstance, findInstances, variantThumbSvg } from "@/lib/design/components";
 import { buildTemplate, templateOrigin, type TemplateId } from "@/lib/design/templates";
 import { objWorldBounds, unionBounds } from "@/lib/editor/geometry";
 import { uid } from "@/lib/utils";
@@ -78,6 +78,8 @@ const DESIGN_OPS = new Set<CommandOp>([
   "instantiateComponent",
   "addVariant",
   "setVariant",
+  "updateComponent",
+  "detachInstance",
   "insertTemplate",
   "setConstraints",
   "ensureSystem",
@@ -107,6 +109,10 @@ export function applyDesignCommand(doc: FolioDoc, cmd: FolioCommand, ctx: ApplyC
       return addVariant(doc, cmd, before);
     case "setVariant":
       return setVariant(doc, cmd, before);
+    case "updateComponent":
+      return updateComponent(doc, cmd, before);
+    case "detachInstance":
+      return detachInstances(doc, cmd, before);
     case "insertTemplate":
       return insertTemplate(doc, cmd, ctx, before);
     case "setConstraints":
@@ -199,15 +205,17 @@ function createComponent(doc: FolioDoc, cmd: Extract<FolioCommand, { op: "create
   if (!picked) return fail(cmd.op, "not_found", "找不到可做成元件的物件", before);
   const name = cmd.name?.trim() || nextName((doc.components ?? []).map((c) => c.name), picked.objects[0]?.name || "元件");
   const local = toLocalTree(picked.objects);
-  const def: ComponentDef = {
+  const def: ComponentDef = withThumbs({
     id: `comp-${uid().slice(0, 8)}`,
     name,
-    variants: [{ id: "default", name: "預設", objects: local.objects }],
-  };
+    variants: [{ id: "default", name: "預設", objects: local.objects, thumbnail: variantThumbSvg(local.objects) }],
+    thumbnail: variantThumbSvg(local.objects),
+    updatedAt: Date.now(),
+  });
   const idSet = new Set(picked.objects.map((o) => o.id));
   const artboardId = picked.objects[0]?.artboardId ?? null;
   const box = unionBounds(picked.objects.map(objWorldBounds));
-  const instance = makeInstance(def, def.variants[0]!, box.x, box.y, artboardId);
+  const instance = makeInstance(def, def.variants[0]!, box.x, box.y, artboardId, "main");
   const layers = doc.layers.map((l, i) => {
     if (i !== picked.layerIndex) {
       return { ...l, objects: l.objects.filter((o) => !idSet.has(o.id)) };
@@ -232,7 +240,7 @@ function instantiateComponent(
   const origin = templateOrigin(doc, board ?? null, board?.width ?? 390);
   const x = cmd.x ?? origin.x;
   const y = cmd.y ?? origin.y;
-  const instance = makeInstance(def, variant, x, y, cmd.artboardId ?? ctx.selectedArtboardId ?? board?.id ?? null);
+  const instance = makeInstance(def, variant, x, y, cmd.artboardId ?? ctx.selectedArtboardId ?? board?.id ?? null, "instance");
   const placed = rehomeObject(instance, doc);
   const { layers, layer } = pickVectorLayer(doc, undefined, ctx.activeLayerId);
   layer.objects = [...layer.objects, placed];
@@ -252,8 +260,11 @@ function addVariant(doc: FolioDoc, cmd: Extract<FolioCommand, { op: "addVariant"
     id: `var-${uid().slice(0, 8)}`,
     name: cmd.name?.trim() || nextName(def.variants.map((v) => v.name), "變體"),
     objects: local.objects,
+    thumbnail: variantThumbSvg(local.objects),
   };
-  const components = (doc.components ?? []).map((c) => (c.id === def.id ? { ...c, variants: [...c.variants, variant] } : c));
+  const components = (doc.components ?? []).map((c) =>
+    c.id === def.id ? withThumbs({ ...c, variants: [...c.variants, variant], updatedAt: Date.now() }) : c,
+  );
   return ok(cmd.op, { ...doc, components }, before, [def.id, variant.id], { result: { variantId: variant.id } });
 }
 
@@ -274,6 +285,82 @@ function setVariant(doc: FolioDoc, cmd: Extract<FolioCommand, { op: "setVariant"
           }),
         }
       : l,
+  );
+  return ok(cmd.op, next, before, [...ids], { selectIds: [...ids] });
+}
+
+function mapComponentInstances(doc: FolioDoc, componentId: string, fn: (g: GroupObj) => VecObj): FolioDoc {
+  const walk = (list: VecObj[]): VecObj[] =>
+    list.map((o) => {
+      if (o.type !== "group") return o;
+      const children = walk(o.children);
+      const base: GroupObj = children === o.children ? o : { ...o, children };
+      if (base.componentId === componentId) return fn(base);
+      return base;
+    });
+  return mapLayers(doc, (l) => (l.kind === "vector" ? { ...l, objects: walk(l.objects) } : l));
+}
+
+function updateComponent(doc: FolioDoc, cmd: Extract<FolioCommand, { op: "updateComponent" }>, before: string): CommandApplyResult {
+  const components = [...(doc.components ?? [])];
+  const idx = components.findIndex((c) => c.id === cmd.componentId);
+  if (idx < 0) return fail(cmd.op, "not_found", "找不到元件", before);
+  let def = components[idx]!;
+  const affected = [def.id];
+  if (cmd.name?.trim()) def = { ...def, name: cmd.name.trim() };
+  if (cmd.description !== undefined) def = { ...def, description: cmd.description };
+  if (cmd.thumbnail) def = { ...def, thumbnail: cmd.thumbnail };
+  const variantId = cmd.variantId;
+  if (cmd.variantName?.trim()) {
+    const variants = def.variants.map((v) =>
+      !variantId || v.id === variantId ? { ...v, name: cmd.variantName!.trim() } : v,
+    );
+    def = { ...def, variants };
+  }
+  if (cmd.instanceId) {
+    const hit = findObject(doc, cmd.instanceId);
+    if (!hit || hit.obj.type !== "group") return fail(cmd.op, "not_found", "請選取元件實例", before);
+    if (hit.obj.locked) return fail(cmd.op, "locked", "實例已鎖定", before);
+    if (hit.obj.componentId !== def.id) return fail(cmd.op, "invalid", "實例不屬於這個元件", before);
+    const captured = captureInstanceVariant(hit.obj);
+    const vid = hit.obj.variantId ?? def.variants[0]?.id;
+    const variants = def.variants.map((v) =>
+      v.id === vid
+        ? { ...v, objects: captured.objects, thumbnail: variantThumbSvg(captured.objects) }
+        : v,
+    );
+    def = { ...def, variants, thumbnail: variantThumbSvg(captured.objects), updatedAt: Date.now() };
+    affected.push(hit.obj.id);
+  }
+  def = withThumbs({ ...def, updatedAt: Date.now() });
+  components[idx] = def;
+  let next: FolioDoc = { ...doc, components };
+  if (cmd.name?.trim()) {
+    next = mapComponentInstances(next, def.id, (g) => (g.componentRole === "main" ? { ...g, name: def.name } : g));
+  }
+  if (cmd.sync) {
+    const beforeSync = findInstances(next, def.id);
+    next = mapComponentInstances(next, def.id, (g) => {
+      if (g.locked) return g;
+      affected.push(g.id);
+      return syncInstance(g, def);
+    });
+    for (const g of beforeSync) affected.push(g.id);
+  }
+  return ok(cmd.op, next, before, [...new Set(affected)], {
+    selectIds: cmd.instanceId ? [cmd.instanceId] : undefined,
+    result: { componentId: def.id, synced: cmd.sync === true, instanceCount: findInstances(next, def.id).length },
+  });
+}
+
+function detachInstances(doc: FolioDoc, cmd: Extract<FolioCommand, { op: "detachInstance" }>, before: string): CommandApplyResult {
+  const hits = collectHits(doc, cmd.ids).filter((h) => h.obj.type === "group" && h.obj.componentId);
+  if (!hits.length) return fail(cmd.op, "not_found", "請選取元件實例", before);
+  const { free } = { free: hits.filter((h) => !h.obj.locked) };
+  if (!free.length) return fail(cmd.op, "locked", "實例已鎖定", before);
+  const ids = new Set(free.map((h) => h.obj.id));
+  const next = mapLayers(doc, (l) =>
+    l.kind === "vector" ? { ...l, objects: mapByIds(l.objects, ids, detachInstance) } : l,
   );
   return ok(cmd.op, next, before, [...ids], { selectIds: [...ids] });
 }
@@ -307,7 +394,7 @@ function insertTemplate(
       label: `插入${built.name}`,
     });
   }
-  const components = [...(nextDoc.components ?? []), ...(built.components ?? [])];
+  const components = [...(nextDoc.components ?? []), ...(built.components ?? []).map(withThumbs)];
   if (built.components?.length) {
     const def = built.components[0]!;
     const variant = def.variants[0]!;
@@ -385,6 +472,19 @@ export function applyObjectPatchExtras(obj: VecObj, patch: ObjectPatch): VecObj 
   if (next.type === "text") {
     if (patch.letterSpacing != null) next.letterSpacing = patch.letterSpacing;
     if (patch.lineHeight != null) next.lineHeight = patch.lineHeight;
+    if (patch.paragraphSpacing != null) next.paragraphSpacing = Math.max(0, patch.paragraphSpacing);
+    if (patch.list === "none" || patch.list === "bullet" || patch.list === "number") next.list = patch.list === "none" ? undefined : patch.list;
+    if (patch.autoHeight != null) {
+      next.autoHeight = patch.autoHeight;
+      if (patch.autoHeight) next.height = undefined;
+    }
+    if (patch.height != null && patch.autoHeight !== true) {
+      next.height = Math.max(1, patch.height);
+      next.autoHeight = false;
+    }
+    if (patch.boxFill !== undefined) next.boxFill = patch.boxFill || undefined;
+    if (patch.fontTokenId !== undefined) next.fontTokenId = patch.fontTokenId || undefined;
+    if (patch.typeTokenId !== undefined) next.typeTokenId = patch.typeTokenId || undefined;
   }
   return next;
 }

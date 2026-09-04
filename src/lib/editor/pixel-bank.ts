@@ -93,6 +93,30 @@ export type StrokeOpts = {
   pixel: boolean;
 };
 
+export function rgbaToHex(r: number, g: number, b: number) {
+  const h = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+  return `#${h(r)}${h(g)}${h(b)}`;
+}
+
+export function sampleRgba(data: Uint8ClampedArray | number[], width: number, height: number, x: number, y: number): string | null {
+  const sx = Math.floor(x);
+  const sy = Math.floor(y);
+  if (sx < 0 || sy < 0 || sx >= width || sy >= height) return null;
+  const i = (sy * width + sx) * 4;
+  const a = data[i + 3] ?? 0;
+  if (a < 8) return null;
+  return rgbaToHex(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0);
+}
+
+export function samplePixelColor(id: string, x: number, y: number): string | null {
+  const c = bank.get(id);
+  if (!c) return null;
+  const ctx = c.getContext("2d");
+  if (!ctx) return null;
+  const img = ctx.getImageData(0, 0, c.width, c.height);
+  return sampleRgba(img.data, img.width, img.height, x, y);
+}
+
 export function paintStroke(
   id: string,
   w: number,

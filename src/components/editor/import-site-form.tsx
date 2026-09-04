@@ -35,6 +35,7 @@ export function ImportSiteForm({ onDone }: { onDone?: () => void }) {
   const [interactive, setInteractive] = useState(false);
   const [notes, setNotes] = useState("");
   const [snapshot, setSnapshot] = useState<string | null>(null);
+  const [reconstruct, setReconstruct] = useState(false);
   const [probe, setProbe] = useState<SiteProbe | null>(null);
   const [probing, setProbing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -97,6 +98,7 @@ export function ImportSiteForm({ onDone }: { onDone?: () => void }) {
     snapshotImage?: string;
     interactive?: boolean;
     notes?: string;
+    reconstruct?: boolean;
   }) => {
     const result = await useEditor.getState().importWebsite({
       url: opts.url,
@@ -110,7 +112,7 @@ export function ImportSiteForm({ onDone }: { onDone?: () => void }) {
       interactive: opts.interactive ?? (opts.mode === "cooperative" ? true : interactive),
       notes: opts.notes ?? notes,
       snapshotImage: opts.snapshotImage,
-      reconstruct: false,
+      reconstruct: opts.reconstruct ?? (mode === "snapshot" ? reconstruct : false),
     });
     if (result.ok) {
       const artboardId = typeof result.result?.artboardId === "string" ? result.result.artboardId : undefined;
@@ -234,6 +236,17 @@ export function ImportSiteForm({ onDone }: { onDone?: () => void }) {
         >
           測試站（拒絕協作）
         </button>
+        <button
+          type="button"
+          className="h-11 rounded-md bg-elevated px-3 text-2xs text-muted"
+          onClick={() => {
+            const next = `${mockUrl}?offline=1`;
+            setUrl(next);
+            void runProbe(next);
+          }}
+        >
+          測試站（離線）
+        </button>
       </div>
 
       {probing ? <p className="text-sm text-muted">探測標頭與標題中…</p> : null}
@@ -271,6 +284,16 @@ export function ImportSiteForm({ onDone }: { onDone?: () => void }) {
             使用測試截圖（青田市集）
           </button>
           {snapshot ? <p className="text-2xs text-muted">已附上圖片，會放到畫板像素層供標註。</p> : null}
+          <label className="flex h-11 items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={reconstruct}
+              onChange={(e) => setReconstruct(e.target.checked)}
+              className="size-4"
+              data-testid="import-site-reconstruct"
+            />
+            同時放上可編輯色票與標題（不是讀 iframe DOM）
+          </label>
         </label>
       ) : null}
 

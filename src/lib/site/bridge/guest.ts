@@ -125,7 +125,10 @@ export function createBridgeGuest(opts: {
     let result: GuestApplyResult = { status: "preview" };
     if (kind === "preview") result = opts.hooks.onPreview?.(change) ?? { status: "preview" };
     if (kind === "confirm") result = opts.hooks.onConfirm?.(change) ?? { status: "acknowledged" };
-    if (kind === "rejected") result = { status: "rejected" };
+    if (kind === "rejected") {
+      opts.hooks.onUndo?.(change);
+      result = { status: "rejected" };
+    }
     if (result.status === "rejected") change = { ...change, phase: "rejected", error: result.reason };
     else if (result.status === "acknowledged") change = { ...change, phase: "acknowledged" };
     else change = { ...change, phase: "preview" };

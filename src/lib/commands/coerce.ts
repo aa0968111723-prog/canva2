@@ -1,6 +1,7 @@
 import {
   makeEllipse,
   makeGroup,
+  makeImage,
   makePath,
   makePolygon,
   makeRect,
@@ -9,6 +10,7 @@ import {
   noStroke,
   solid,
 } from "@/lib/documents/factory";
+import { maskOf, normalizeCrop, normalizeFilters } from "@/lib/design/assets";
 import { DEFAULT_FILL, DEFAULT_STROKE, type Fill, type Stroke, type VecObj } from "@/lib/documents/types";
 import { uid } from "@/lib/utils";
 
@@ -105,6 +107,15 @@ export function coerceVecObj(raw: unknown): VecObj | null {
       fontFamily: typeof o.fontFamily === "string" ? o.fontFamily : "Instrument Sans",
       align: o.align === "center" || o.align === "right" || o.align === "left" ? o.align : "left",
       bindKey: typeof o.bindKey === "string" ? o.bindKey : undefined,
+      letterSpacing: num(o.letterSpacing, 0),
+      lineHeight: num(o.lineHeight, 1.2),
+      autoHeight: o.autoHeight === false ? false : o.autoHeight === true ? true : undefined,
+      height: o.height == null ? undefined : Math.max(1, num(o.height, 0)),
+      paragraphSpacing: o.paragraphSpacing == null ? undefined : Math.max(0, num(o.paragraphSpacing, 0)),
+      list: o.list === "bullet" || o.list === "number" ? o.list : undefined,
+      boxFill: o.boxFill ? asFill(o.boxFill, { kind: "none" }) : undefined,
+      fontTokenId: typeof o.fontTokenId === "string" ? o.fontTokenId : undefined,
+      typeTokenId: typeof o.typeTokenId === "string" ? o.typeTokenId : undefined,
       fill: asFill(o.fill, solid("#161618")),
       stroke: asStroke(o.stroke, noStroke()),
     });
@@ -175,6 +186,32 @@ export function coerceVecObj(raw: unknown): VecObj | null {
       height: Math.max(1, num(o.height, 80)),
       artboardId: artboardId ?? null,
     };
+  }
+  if (type === "image") {
+    const assetId = typeof o.assetId === "string" ? o.assetId : "";
+    if (!assetId) return null;
+    const cropRaw = o.crop && typeof o.crop === "object" ? (o.crop as Record<string, unknown>) : null;
+    const crop = cropRaw ? normalizeCrop({ x: num(cropRaw.x), y: num(cropRaw.y), width: num(cropRaw.width, 1), height: num(cropRaw.height, 1) }) : undefined;
+    const filters = o.filters && typeof o.filters === "object" ? normalizeFilters(o.filters as { brightness?: number; contrast?: number; saturate?: number; blur?: number }) : undefined;
+    const svgFills =
+      o.svgFills && typeof o.svgFills === "object"
+        ? Object.fromEntries(Object.entries(o.svgFills as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === "string"))
+        : undefined;
+    return makeImage({
+      ...extra,
+      x,
+      y,
+      width: Math.max(1, num(o.width, 100)),
+      height: Math.max(1, num(o.height, 80)),
+      assetId,
+      corner: Math.max(0, num(o.corner)),
+      crop,
+      filters,
+      mask: o.mask ? maskOf(o.mask) : undefined,
+      svgFills,
+      fill: asFill(o.fill, noneFill()),
+      stroke: asStroke(o.stroke, noStroke()),
+    });
   }
   return null;
 }

@@ -60,6 +60,16 @@ function ellipsePoints(x: number, y: number, w: number, h: number) {
 }
 
 export function cloneTree(obj: VecObj, dx = 0, dy = 0): VecObj {
+  if (obj.type === "group") {
+    const children = obj.children.map((ch) => cloneTree(ch, dx, dy));
+    const next = structuredClone(obj);
+    next.id = uid();
+    next.x += dx;
+    next.y += dy;
+    next.children = children;
+    if (next.componentRole === "main") next.componentRole = "instance";
+    return next;
+  }
   const c = structuredClone(obj) as VecObj;
   c.id = uid();
   if (c.type === "line") {
@@ -68,6 +78,8 @@ export function cloneTree(obj: VecObj, dx = 0, dy = 0): VecObj {
     c.x2 += dx;
     c.y2 += dy;
   } else if (c.type === "path") {
+    c.x += dx;
+    c.y += dy;
     c.points = c.points.map((p) => ({ ...p, x: p.x + dx, y: p.y + dy }));
   } else {
     c.x += dx;

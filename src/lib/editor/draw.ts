@@ -1,6 +1,8 @@
-import type { Artboard, Fill, FolioDoc, Layer, Stroke, VecObj } from "@/lib/documents/types";
+import type { Artboard, Fill, FolioDoc, ImageObj, Layer, Stroke, VecObj } from "@/lib/documents/types";
 import { PASTEBOARD } from "@/lib/documents/types";
 import { artboardSafeRect, framesOf, hasArtboards, pixelKey, unionFrames } from "@/lib/documents/artboards";
+import { findAsset } from "@/lib/design/assets";
+import { getImagePaint } from "@/lib/editor/image-bank";
 import {
   boundsHandles,
   objBounds,
@@ -17,6 +19,9 @@ import {
 import { getPixelCanvas, hasPixelCanvas } from "@/lib/editor/pixel-bank";
 import type { SnapGuide } from "@/lib/editor/snap";
 import { SITE_MODE_META, sourceOfArtboard } from "@/lib/site/source";
+import { selectedObjects } from "@/lib/editor/arrange";
+import { formatMeasure, type MeasureHud } from "@/lib/editor/measure";
+import { boxFillOf, layoutTextObj } from "@/lib/editor/text-layout";
 
 export type View = { zoom: number; panX: number; panY: number; cssW: number; cssH: number; dpr: number };
 
@@ -26,7 +31,7 @@ export type Draft =
   | { kind: "polygon"; x: number; y: number; width: number; height: number; sides: number; star: boolean }
   | { kind: "line"; x: number; y: number; x2: number; y2: number }
   | { kind: "path"; points: { x: number; y: number }[]; closed: boolean }
-  | { kind: "marquee"; x: number; y: number; width: number; height: number }
+  | { kind: "marquee"; x: number; y: number; width: number; height: number; mode?: "intersect" | "contain" }
   | { kind: "slice"; x: number; y: number; width: number; height: number };
 
 export function shapeDraft(
@@ -44,7 +49,9 @@ export function shapeDraft(
   if (tool === "star") return { kind: "polygon", ...r, sides, star: true };
   if (tool === "line") return { kind: "line", x: a.x, y: a.y, x2: b.x, y2: b.y };
   if (tool === "slice") return { kind: "slice", ...r };
-  if (tool === "move" || tool === "marquee" || tool === "crop") return { kind: "marquee", ...r };
+  if (tool === "move" || tool === "marquee" || tool === "crop") {
+    return { kind: "marquee", ...r, mode: b.x < a.x ? "intersect" : "contain" };
+  }
   return { kind: "rect", ...r, corner };
 }
 
@@ -136,17 +143,22 @@ function traceObj(ctx: CanvasRenderingContext2D, obj: VecObj) {
     return;
   }
   if (obj.type === "text") {
+    const b = objBounds(obj);
     ctx.beginPath();
-    ctx.rect(obj.x, obj.y, obj.width, obj.fontSize * obj.lineHeight * (obj.text.split("\n").length || 1));
+    ctx.rect(obj.x, obj.y, obj.width, b.height);
     return;
   }
   if (obj.type === "group") {
     ctx.beginPath();
     ctx.rect(obj.x, obj.y, obj.width, obj.height);
+    return;
+  }
+  if (obj.type === "image") {
+    traceRect(ctx, obj.x, obj.y, obj.width, obj.height, obj.corner);
   }
 }
 
-function paintObject(ctx: CanvasRenderingContext2D, obj: VecObj, slices: boolean) {
+function paintObject(ctx: CanvasRenderingContext2D, obj: VecObj, slices: boolean, hideTextId?: string | null, doc?: FolioDoc) {
   if (!obj.visible) return;
   if (obj.type === "slice" && !slices) return;
   ctx.save();
@@ -158,21 +170,12 @@ function paintObject(ctx: CanvasRenderingContext2D, obj: VecObj, slices: boolean
     ctx.translate(-(b.x + b.width / 2), -(b.y + b.height / 2));
   }
   if (obj.type === "text") {
-    ctx.font = `${obj.fontWeight} ${obj.fontSize}px ${obj.fontFamily}, sans-serif`;
-    ctx.textBaseline = "top";
-    ctx.textAlign = obj.align;
-    const x =
-      obj.align === "center" ? obj.x + obj.width / 2 : obj.align === "right" ? obj.x + obj.width : obj.x;
-    if (applyFill(ctx, obj.fill, obj.x, obj.y, obj.width, obj.fontSize)) {
-      obj.text.split("\n").forEach((ln, i) => {
-        ctx.fillText(ln, x, obj.y + i * obj.fontSize * obj.lineHeight);
-      });
-    }
+    paintText(ctx, obj, hideTextId === obj.id);
     ctx.restore();
     return;
   }
   if (obj.type === "group") {
-    for (const c of obj.children) paintObject(ctx, c, slices);
+    for (const c of obj.children) paintObject(ctx, c, slices, hideTextId, doc);
     ctx.restore();
     return;
   }
@@ -181,6 +184,11 @@ function paintObject(ctx: CanvasRenderingContext2D, obj: VecObj, slices: boolean
     ctx.strokeStyle = "rgba(197,204,214,0.9)";
     ctx.lineWidth = 1;
     ctx.strokeRect(obj.x, obj.y, obj.width, obj.height);
+    ctx.restore();
+    return;
+  }
+  if (obj.type === "image") {
+    paintImage(ctx, obj, doc);
     ctx.restore();
     return;
   }
@@ -255,12 +263,122 @@ function paintPixelLayer(ctx: CanvasRenderingContext2D, layer: Layer, doc: Folio
   if (hasPixelCanvas(layer.id)) ctx.drawImage(getPixelCanvas(layer.id, doc.width, doc.height), 0, 0);
 }
 
-function paintLayer(ctx: CanvasRenderingContext2D, layer: Layer, doc: FolioDoc, slices: boolean) {
+function paintGlyphLine(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  letterSpacing: number,
+  fill: boolean,
+  stroke: boolean,
+) {
+  if (!letterSpacing) {
+    if (stroke) ctx.strokeText(text, x, y);
+    if (fill) ctx.fillText(text, x, y);
+    return;
+  }
+  let cx = x;
+  const align = ctx.textAlign;
+  const chars = [...text];
+  if (align === "center" || align === "right") {
+    const total = chars.reduce((w, ch, i) => w + ctx.measureText(ch).width + (i < chars.length - 1 ? letterSpacing : 0), 0);
+    cx = align === "center" ? x - total / 2 : x - total;
+    ctx.textAlign = "left";
+  }
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i]!;
+    if (stroke) ctx.strokeText(ch, cx, y);
+    if (fill) ctx.fillText(ch, cx, y);
+    cx += ctx.measureText(ch).width + letterSpacing;
+  }
+  ctx.textAlign = align;
+}
+
+function paintText(ctx: CanvasRenderingContext2D, obj: Extract<VecObj, { type: "text" }>, hideGlyphs: boolean) {
+  const b = objBounds(obj);
+  const box = boxFillOf(obj);
+  if (box && applyFill(ctx, box, obj.x, obj.y, obj.width, b.height)) {
+    ctx.fillRect(obj.x, obj.y, obj.width, b.height);
+  }
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(obj.x, obj.y, obj.width, b.height);
+  ctx.clip();
+  const layout = layoutTextObj(obj);
+  const shadow = obj.shadow && obj.shadow.opacity > 0 ? obj.shadow : null;
+  if (shadow) {
+    ctx.shadowOffsetX = shadow.dx;
+    ctx.shadowOffsetY = shadow.dy;
+    ctx.shadowBlur = shadow.blur;
+    ctx.shadowColor = withAlpha(shadow.color, shadow.opacity);
+  }
+  ctx.font = `${obj.fontWeight} ${obj.fontSize}px ${obj.fontFamily}, "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif`;
+  ctx.textBaseline = "top";
+  ctx.textAlign = "left";
+  const doFill = !hideGlyphs && applyFill(ctx, obj.fill, obj.x, obj.y, obj.width, b.height);
+  const doStroke = !hideGlyphs && applyStroke(ctx, obj.stroke);
+  if (doStroke) {
+    ctx.lineJoin = "round";
+    ctx.miterLimit = 2;
+  }
+  if (doFill || doStroke) {
+    for (const ln of layout.lines) {
+      if (ln.mark) paintGlyphLine(ctx, ln.mark, obj.x, obj.y + ln.y, obj.letterSpacing, doFill, doStroke);
+      paintGlyphLine(ctx, ln.text, obj.x + ln.x, obj.y + ln.y, obj.letterSpacing, doFill, doStroke);
+    }
+  }
+  ctx.restore();
+}
+
+function paintImage(ctx: CanvasRenderingContext2D, obj: ImageObj, doc?: FolioDoc) {
+  const asset = doc ? findAsset(doc, obj.assetId) : null;
+  const paint = asset ? getImagePaint(asset, obj) : null;
+  ctx.save();
+  ctx.beginPath();
+  if (obj.mask === "circle") {
+    ctx.ellipse(obj.x + obj.width / 2, obj.y + obj.height / 2, Math.max(0.5, obj.width / 2), Math.max(0.5, obj.height / 2), 0, 0, Math.PI * 2);
+  } else {
+    traceRect(ctx, obj.x, obj.y, obj.width, obj.height, obj.corner);
+  }
+  ctx.clip();
+  if (paint) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(paint, obj.x, obj.y, obj.width, obj.height);
+  } else {
+    ctx.fillStyle = "rgba(197,204,214,0.18)";
+    ctx.fillRect(obj.x, obj.y, obj.width, obj.height);
+    ctx.strokeStyle = "rgba(197,204,214,0.7)";
+    ctx.setLineDash([6, 4]);
+    ctx.lineWidth = 1;
+    ctx.strokeRect(obj.x + 0.5, obj.y + 0.5, Math.max(0, obj.width - 1), Math.max(0, obj.height - 1));
+    ctx.setLineDash([]);
+    if (obj.width > 48 && obj.height > 24) {
+      ctx.fillStyle = "rgba(197,204,214,0.85)";
+      ctx.font = `${Math.min(13, obj.height / 3)}px "Instrument Sans", sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(asset ? "載入中" : "缺少素材", obj.x + obj.width / 2, obj.y + obj.height / 2);
+    }
+  }
+  ctx.restore();
+  if (applyStroke(ctx, obj.stroke)) {
+    ctx.beginPath();
+    if (obj.mask === "circle") {
+      ctx.ellipse(obj.x + obj.width / 2, obj.y + obj.height / 2, Math.max(0.5, obj.width / 2), Math.max(0.5, obj.height / 2), 0, 0, Math.PI * 2);
+    } else {
+      traceRect(ctx, obj.x, obj.y, obj.width, obj.height, obj.corner);
+    }
+    ctx.stroke();
+  }
+}
+
+function paintLayer(ctx: CanvasRenderingContext2D, layer: Layer, doc: FolioDoc, slices: boolean, hideTextId?: string | null) {
   if (!layer.visible) return;
   ctx.save();
   ctx.globalAlpha *= layer.opacity;
   if (layer.kind === "pixel") paintPixelLayer(ctx, layer, doc);
-  else for (const obj of layer.objects) paintObject(ctx, obj, slices);
+  else for (const obj of layer.objects) paintObject(ctx, obj, slices, hideTextId, doc);
   ctx.restore();
 }
 
@@ -356,9 +474,11 @@ function paintArtboardHandles(ctx: CanvasRenderingContext2D, f: Artboard, zoom: 
 
 function paintDraft(ctx: CanvasRenderingContext2D, draft: Draft, zoom: number) {
   ctx.save();
+  const contain = draft.kind === "marquee" && draft.mode === "contain";
   ctx.strokeStyle = "rgba(197,204,214,0.9)";
-  ctx.fillStyle = "rgba(197,204,214,0.12)";
+  ctx.fillStyle = contain ? "rgba(197,204,214,0.06)" : "rgba(197,204,214,0.14)";
   ctx.lineWidth = 1 / zoom;
+  if (contain) ctx.setLineDash([4 / zoom, 3 / zoom]);
   if (draft.kind === "path") {
     ctx.beginPath();
     draft.points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
@@ -380,7 +500,7 @@ function paintDraft(ctx: CanvasRenderingContext2D, draft: Draft, zoom: number) {
   ctx.restore();
 }
 
-function paintBox(ctx: CanvasRenderingContext2D, obj: VecObj, zoom: number, withHandles: boolean) {
+function paintBox(ctx: CanvasRenderingContext2D, obj: VecObj, zoom: number, withHandles: boolean, handlePx = 8) {
   const b = objBounds(obj);
   const c = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
   ctx.save();
@@ -392,15 +512,16 @@ function paintBox(ctx: CanvasRenderingContext2D, obj: VecObj, zoom: number, with
   ctx.strokeRect(b.x, b.y, b.width, b.height);
   ctx.restore();
   if (!withHandles) return;
-  paintHandleSet(ctx, selectionHandles(obj, zoom), zoom);
+  paintHandleSet(ctx, selectionHandles(obj, zoom), zoom, handlePx);
 }
 
 function paintHandleSet(
   ctx: CanvasRenderingContext2D,
   handles: { name: string; pt: { x: number; y: number } }[],
   zoom: number,
+  handlePx = 8,
 ) {
-  const hs = 8 / zoom;
+  const hs = handlePx / zoom;
   const top = handles.find((x) => x.name === "n");
   const rot = handles.find((x) => x.name === "rotate");
   if (top && rot) {
@@ -437,26 +558,56 @@ function paintHandleSet(
   }
 }
 
-function paintSelection(ctx: CanvasRenderingContext2D, doc: FolioDoc, ids: string[], zoom: number) {
+function paintSelection(ctx: CanvasRenderingContext2D, doc: FolioDoc, ids: string[], zoom: number, handlePx = 8) {
   if (!ids.length) return;
   ctx.save();
   ctx.strokeStyle = "rgba(197,204,214,0.95)";
   ctx.fillStyle = "#ececec";
   ctx.lineWidth = 1 / zoom;
-  const selected: VecObj[] = [];
-  for (const l of doc.layers) {
-    for (const obj of l.objects) {
-      if (ids.includes(obj.id)) selected.push(obj);
-    }
-  }
+  const selected: VecObj[] = selectedObjects(doc, ids);
   if (selected.length > 1) {
-    for (const obj of selected) paintBox(ctx, obj, zoom, false);
+    for (const obj of selected) paintBox(ctx, obj, zoom, false, handlePx);
     const u = unionBounds(selected.map(objWorldBounds));
     ctx.strokeRect(u.x, u.y, u.width, u.height);
-    paintHandleSet(ctx, boundsHandles(u, zoom), zoom);
+    paintHandleSet(ctx, boundsHandles(u, zoom), zoom, handlePx);
   } else if (selected[0]) {
-    paintBox(ctx, selected[0], zoom, true);
+    paintBox(ctx, selected[0], zoom, true, handlePx);
   }
+  ctx.restore();
+}
+
+function paintMeasure(ctx: CanvasRenderingContext2D, measure: MeasureHud, zoom: number) {
+  const text = formatMeasure(measure);
+  const font = Math.max(10 / zoom, 11 / zoom);
+  ctx.save();
+  ctx.font = `${font}px "IBM Plex Mono", ui-monospace, monospace`;
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "center";
+  const w = ctx.measureText(text).width;
+  const padX = 7 / zoom;
+  const padY = 5 / zoom;
+  const x = measure.at.x;
+  const y = measure.at.y + 16 / zoom;
+  ctx.fillStyle = "rgba(12,12,14,0.9)";
+  const left = x - w / 2 - padX;
+  const top = y - font / 2 - padY;
+  const bw = w + padX * 2;
+  const bh = font + padY * 2;
+  const r = 4 / zoom;
+  ctx.beginPath();
+  ctx.moveTo(left + r, top);
+  ctx.lineTo(left + bw - r, top);
+  ctx.quadraticCurveTo(left + bw, top, left + bw, top + r);
+  ctx.lineTo(left + bw, top + bh - r);
+  ctx.quadraticCurveTo(left + bw, top + bh, left + bw - r, top + bh);
+  ctx.lineTo(left + r, top + bh);
+  ctx.quadraticCurveTo(left, top + bh, left, top + bh - r);
+  ctx.lineTo(left, top + r);
+  ctx.quadraticCurveTo(left, top, left + r, top);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#ececec";
+  ctx.fillText(text, x, y);
   ctx.restore();
 }
 
@@ -475,10 +626,33 @@ function paintNodes(ctx: CanvasRenderingContext2D, points: { x: number; y: numbe
 
 function paintSnapGuides(ctx: CanvasRenderingContext2D, guides: SnapGuide[], view: View) {
   ctx.save();
-  ctx.strokeStyle = "rgba(197,204,214,0.7)";
-  ctx.lineWidth = 1 / view.zoom;
   const pad = 4000;
   for (const g of guides) {
+    if (g.kind === "space" && g.a != null && g.b != null) {
+      const mid = ((g.span0 ?? 0) + (g.span1 ?? 0)) / 2;
+      ctx.strokeStyle = "rgba(232, 168, 124, 0.95)";
+      ctx.lineWidth = 1 / view.zoom;
+      ctx.beginPath();
+      if (g.axis === "x") {
+        ctx.moveTo(g.a, mid);
+        ctx.lineTo(g.b, mid);
+        ctx.moveTo(g.a, mid - 4 / view.zoom);
+        ctx.lineTo(g.a, mid + 4 / view.zoom);
+        ctx.moveTo(g.b, mid - 4 / view.zoom);
+        ctx.lineTo(g.b, mid + 4 / view.zoom);
+      } else {
+        ctx.moveTo(mid, g.a);
+        ctx.lineTo(mid, g.b);
+        ctx.moveTo(mid - 4 / view.zoom, g.a);
+        ctx.lineTo(mid + 4 / view.zoom, g.a);
+        ctx.moveTo(mid - 4 / view.zoom, g.b);
+        ctx.lineTo(mid + 4 / view.zoom, g.b);
+      }
+      ctx.stroke();
+      continue;
+    }
+    ctx.strokeStyle = "rgba(197,204,214,0.75)";
+    ctx.lineWidth = 1 / view.zoom;
     ctx.beginPath();
     if (g.axis === "x") {
       ctx.moveTo(g.at, -view.panY / view.zoom - pad);
@@ -507,6 +681,9 @@ export function drawWorkspace(
     showGrid?: boolean;
     showGuides?: boolean;
     gridSize?: number;
+    measure?: MeasureHud | null;
+    handlePx?: number;
+    editingTextId?: string | null;
   },
 ) {
   const { cssW, cssH, dpr, zoom, panX, panY } = view;
@@ -538,7 +715,7 @@ export function drawWorkspace(
   if (opts.showGrid && !opts.preview) paintGrid(ctx, frames, zoom, opts.gridSize ?? 16);
   if (opts.showGuides && !opts.preview) paintCenterGuides(ctx, frames, zoom);
 
-  for (const layer of doc.layers) paintLayer(ctx, layer, doc, !!opts.showSlices);
+  for (const layer of doc.layers) paintLayer(ctx, layer, doc, !!opts.showSlices, opts.editingTextId);
   ctx.restore();
 
   ctx.save();
@@ -551,9 +728,10 @@ export function drawWorkspace(
       const f = frames.find((a) => a.id === opts.selectedArtboardId);
       if (f) paintArtboardHandles(ctx, f, zoom);
     }
-    paintSelection(ctx, doc, opts.selectedIds, zoom);
+    paintSelection(ctx, doc, opts.selectedIds, zoom, opts.handlePx ?? 8);
     if (opts.nodePoints) paintNodes(ctx, opts.nodePoints, zoom);
     if (opts.snapGuides?.length) paintSnapGuides(ctx, opts.snapGuides, view);
+    if (opts.measure) paintMeasure(ctx, opts.measure, zoom);
   }
   ctx.restore();
 }
@@ -590,7 +768,7 @@ export function rasterizeRegion(
       for (const obj of layer.objects) {
         if (obj.type === "slice") continue;
         if (scoped && obj.artboardId !== fid) continue;
-        paintObject(ctx, obj, false);
+        paintObject(ctx, obj, false, null, doc);
       }
     }
     ctx.restore();

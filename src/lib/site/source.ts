@@ -39,6 +39,27 @@ export function viewportSize(id: SiteViewport): { width: number; height: number 
   return { width: hit.width, height: hit.height };
 }
 
+export function uniquePalette(colors: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of colors) {
+    const hex = normalizeHex(raw);
+    if (!hex || seen.has(hex)) continue;
+    seen.add(hex);
+    out.push(hex);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+function normalizeHex(raw: string): string | null {
+  const m = raw.trim().match(/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/);
+  if (!m) return null;
+  const body = m[1]!;
+  if (body.length === 3) return `#${body.split("").map((c) => c + c).join("")}`.toLowerCase();
+  return `#${body.toLowerCase()}`;
+}
+
 export function makeExternalSource(p: {
   mode: SiteMode;
   name: string;
@@ -52,6 +73,7 @@ export function makeExternalSource(p: {
   notes?: string;
   snapshotImage?: string;
   frameStatus?: FrameStatus;
+  palette?: string[];
 }): ExternalSource {
   const viewport = p.viewport ?? "phone";
   const size = viewportSize(viewport);
@@ -72,6 +94,7 @@ export function makeExternalSource(p: {
     interactive: p.interactive ?? p.mode === "cooperative",
     notes: (p.notes ?? "").slice(0, 400),
     snapshotImage: p.snapshotImage,
+    palette: p.palette?.length ? uniquePalette(p.palette) : undefined,
     frameStatus: p.frameStatus,
     coopStatus: p.mode === "cooperative" ? "waiting" : undefined,
     createdAt: now,

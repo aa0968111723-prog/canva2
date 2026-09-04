@@ -3,9 +3,10 @@ import { X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ImportSiteForm } from "@/components/editor/import-site-form";
-import { ADD_BOARD_PRESETS } from "@/lib/documents/artboards";
+import { ADD_BOARD_GROUPS } from "@/lib/documents/artboards";
 import { type SizePreset } from "@/lib/documents/presets";
 import { pxToUnit, unitToPx, type Unit } from "@/lib/units";
+import { useEditor } from "@/lib/editor/store";
 import { cn } from "@/lib/utils";
 
 const UNITS: { id: Unit; label: string }[] = [
@@ -27,6 +28,7 @@ export function AddArtboardSheet({ open, onClose, onAdd }: Props) {
   const [height, setHeight] = useState(1080);
   const [dpi, setDpi] = useState(72);
   const [name, setName] = useState("");
+  const hasBoards = useEditor((s) => (s.doc?.artboards?.length ?? 0) > 0);
 
   const px = useMemo(
     () => ({ w: Math.round(unitToPx(width, unit, dpi)), h: Math.round(unitToPx(height, unit, dpi)) }),
@@ -45,8 +47,6 @@ export function AddArtboardSheet({ open, onClose, onAdd }: Props) {
   }, [open, onClose]);
 
   if (!open) return null;
-
-  const presets = ADD_BOARD_PRESETS.filter((p) => p.id !== "custom");
 
   const switchUnit = (next: Unit) => {
     const wpx = unitToPx(width, unit, dpi);
@@ -91,6 +91,19 @@ export function AddArtboardSheet({ open, onClose, onAdd }: Props) {
             <span className="mb-1.5 block text-2xs font-medium uppercase tracking-wider text-subtle">名稱</span>
             <Input value={name} placeholder="選尺寸後自動帶入" onChange={(e) => setName(e.target.value)} data-testid="board-name" />
           </label>
+          {hasBoards ? (
+            <button
+              type="button"
+              data-testid="open-adapt-from-add"
+              className="mb-3 h-11 w-full rounded-md border border-border text-sm text-fg hover:bg-elevated"
+              onClick={() => {
+                onClose();
+                useEditor.getState().setAdaptOpen(true);
+              }}
+            >
+              從目前畫板做成其他尺寸
+            </button>
+          ) : null}
           <div className="mb-3 flex gap-1 rounded-md bg-elevated p-1">
             <button
               type="button"
@@ -118,18 +131,25 @@ export function AddArtboardSheet({ open, onClose, onAdd }: Props) {
           </div>
 
           {mode === "size" ? (
-            <div className="grid grid-cols-2 gap-2">
-              {presets.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  data-testid={`board-preset-${p.id}`}
-                  onClick={() => onAdd(p, name.trim() || undefined)}
-                  className="flex flex-col items-start gap-1 rounded-md border border-border bg-elevated px-3 py-3 text-left transition-colors hover:border-accent/40 hover:bg-panel"
-                >
-                  <span className="text-sm font-medium">{p.label}</span>
-                  <span className="font-mono text-2xs text-muted">{p.hint}</span>
-                </button>
+            <div className="flex flex-col gap-3">
+              {ADD_BOARD_GROUPS.map((g) => (
+                <div key={g.id}>
+                  <p className="mb-1.5 text-2xs font-medium uppercase tracking-wider text-subtle">{g.label}</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {g.presets.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        data-testid={`board-preset-${p.id}`}
+                        onClick={() => onAdd(p, name.trim() || undefined)}
+                        className="flex flex-col items-start gap-1 rounded-md border border-border bg-elevated px-3 py-3 text-left transition-colors hover:border-accent/40 hover:bg-panel"
+                      >
+                        <span className="text-sm font-medium">{p.label}</span>
+                        <span className="font-mono text-2xs text-muted">{p.hint}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
               ))}
             </div>
           ) : mode === "site" ? (
@@ -148,6 +168,7 @@ export function AddArtboardSheet({ open, onClose, onAdd }: Props) {
                     height,
                     unit,
                     dpi,
+                    kind: "custom",
                   },
                   name.trim() || undefined,
                 );

@@ -28,6 +28,17 @@ export function collectObjectIds(doc: FolioDoc): string[] {
   return ids;
 }
 
+export function mapObjectTree(objects: VecObj[], fn: (obj: VecObj) => VecObj): VecObj[] {
+  return objects.map((obj) => {
+    const next = fn(obj);
+    if (next.type === "group") {
+      const sameKids = obj.type === "group" && next.children === obj.children;
+      return { ...next, children: sameKids ? mapObjectTree(obj.children, fn) : next.children };
+    }
+    return next;
+  });
+}
+
 export function mapByIds(objects: VecObj[], ids: Set<string>, fn: (obj: VecObj) => VecObj): VecObj[] {
   return objects.map((obj) => {
     const next = ids.has(obj.id) ? fn(obj) : obj;

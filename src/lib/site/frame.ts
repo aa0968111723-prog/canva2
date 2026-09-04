@@ -35,6 +35,26 @@ function ancestorAllows(tokens: string[], embedderOrigin: string, targetOrigin: 
   return false;
 }
 
+export function frameFlagsFromSiteUrl(url: URL): {
+  xFrameOptions: string | null;
+  csp: string | null;
+  offline: boolean;
+  timedOut: boolean;
+  mixed: boolean;
+  httpStatus?: number;
+} {
+  const embed = url.searchParams.get("embed") || url.searchParams.get("frame") || "allow";
+  const offline = url.searchParams.get("offline") === "1";
+  return {
+    xFrameOptions: embed === "deny" ? "DENY" : embed === "sameorigin" ? "SAMEORIGIN" : null,
+    csp: url.searchParams.get("csp") === "none" ? "frame-ancestors 'none'" : null,
+    offline,
+    timedOut: url.searchParams.get("timeout") === "1",
+    mixed: url.searchParams.get("mixed") === "1",
+    httpStatus: offline ? 503 : 200,
+  };
+}
+
 export function classifyFrameHeaders(opts: {
   xFrameOptions?: string | null;
   csp?: string | null;

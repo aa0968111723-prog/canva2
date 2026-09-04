@@ -144,7 +144,7 @@ export function applyTokenToObject(obj: VecObj, token: DesignToken, target: Toke
   }
   if (obj.type !== "text") return obj;
   if (t === "font" && token.kind === "font") {
-    return { ...obj, fontFamily: token.value };
+    return { ...obj, fontFamily: token.value, fontTokenId: token.id };
   }
   if (t === "type") {
     const parsed = parseTypeValue(token.value);
@@ -155,6 +155,7 @@ export function applyTokenToObject(obj: VecObj, token: DesignToken, target: Toke
       lineHeight: parsed.lineHeight,
       fontWeight: parsed.fontWeight,
       fontFamily: parsed.fontFamily ?? obj.fontFamily,
+      typeTokenId: token.id,
     };
   }
   return obj;

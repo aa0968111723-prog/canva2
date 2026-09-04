@@ -77,3 +77,15 @@ export function fitCanvas(compact?: boolean) {
   if (!r || r.width < 8 || r.height < 8) return;
   useEditor.getState().fit(r.width, r.height, compact ?? isPhoneWidth(window.innerWidth));
 }
+
+export function revealAuditIssue(objectIds: string[], artboardId?: string | null) {
+  const st = useEditor.getState();
+  if (objectIds.length) st.select(objectIds);
+  else if (artboardId) st.selectArtboard(artboardId);
+  else return;
+  const el = document.querySelector("[data-canvas-host]");
+  const r = el?.getBoundingClientRect();
+  if (!r || r.width < 8 || r.height < 8) return;
+  if (objectIds.length) st.fitSelection(r.width, r.height);
+  else if (artboardId) st.focusArtboard(artboardId, r.width, r.height);
+}
